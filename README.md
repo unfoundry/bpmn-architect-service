@@ -154,4 +154,4 @@ uvicorn main:app --host 0.0.0.0 --port 8002 --reload
 
 ## License
 
-Apache-2.0. Copyright &copy; 2026 BPMN Architect / Unfoundry.
+GNU General Public License Copyright &copy; 2026 BPMN Architect / Unfoundry.
