@@ -1,0 +1,20 @@
+services:
+  bpmn-architect-service:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: bpmn-architect-service
+    restart: unless-stopped
+    ports:
+      - "${SERVICE_PORT:-8002}:8002"
+    env_file:
+      - .env
+    environment:
+      SERVICE_HOST: 0.0.0.0
+      SERVICE_PORT: 8002
+      STORAGE_DIR: /data/diagram_storage
+      DATABASE_URL: ${DATABASE_URL:-sqlite:////data/db/bpmn_architect.db}
+    volumes:
+      - ./diagram_storage:/data/diagram_storage
+      - ./data:/data/db
+

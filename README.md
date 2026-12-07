@@ -125,6 +125,18 @@ python main.py
 uvicorn main:app --host 0.0.0.0 --port 8002 --reload
 ```
 
+### 5. Running with Docker Compose (Minimal Alpine)
+
+A multi-stage `python:3.12-alpine` `Dockerfile` and `docker-compose.yml` are included for containerized deployments:
+
+```bash
+cp .env.example .env
+docker compose up -d --build
+```
+
+- Persists diagrams in `./diagram_storage:/data/diagram_storage` and SQLite in `./data:/data/db` (or set `DATABASE_URL` in `.env` for SQL Server).
+- Runs as non-root `appuser` with an automatic `/health` check on port `8002`.
+
 - Public Status Board: `http://localhost:8002/`
 - Administrative Console: `http://localhost:8002/admin`
 - Interactive OpenAPI Docs: `http://localhost:8002/docs`
