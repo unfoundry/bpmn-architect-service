@@ -470,6 +470,94 @@
     </div>
   </div>
 
+  <!-- Governance & Activity Audit Logs Panel -->
+  <div class="card card-custom p-4 mt-4">
+    <div class="d-flex flex-wrap align-items-center justify-content-between gap-3 mb-3">
+      <div>
+        <div class="d-flex align-items-center gap-2 mb-1">
+          <h5 class="fw-bold text-dark mb-0"><i class="bi bi-journal-text text-primary me-2"></i>Governance &amp; Activity Audit Logs</h5>
+          <span class="badge bg-light text-secondary border font-monospace">Retention: {{ audit_retention or 'Never' }}</span>
+        </div>
+        <div class="text-muted small">Recent diagram creations, dual-saves, Final overrides, deletions, unlocks, and folder renames.</div>
+      </div>
+      <div class="d-flex flex-wrap align-items-center gap-2">
+        <button type="button" class="btn btn-sm btn-outline-primary" onclick="reindexSqlStorage()" title="Sync disk .json files into SQL index">
+          <i class="bi bi-arrow-repeat me-1"></i>Re-index SQL
+        </button>
+        <select id="auditActionFilter" class="form-select form-select-sm" style="width: 175px;">
+          <option value="">All Actions</option>
+          <option value="CREATE_DIAGRAM">CREATE_DIAGRAM</option>
+          <option value="SAVE_DIAGRAM">SAVE_DIAGRAM</option>
+          <option value="SAVE_FINAL_OVERRIDE">SAVE_FINAL_OVERRIDE</option>
+          <option value="UPDATE_METADATA">UPDATE_METADATA</option>
+          <option value="DELETE_DIAGRAM">DELETE_DIAGRAM</option>
+          <option value="RESTORE_DIAGRAM">RESTORE_DIAGRAM</option>
+          <option value="FORCE_UNLOCK">FORCE_UNLOCK</option>
+          <option value="RENAME_FOLDER">RENAME_FOLDER</option>
+          <option value="REINDEX_STORAGE">REINDEX_STORAGE</option>
+        </select>
+        <div class="input-group input-group-sm" style="width: 220px;">
+          <span class="input-group-text bg-white border-end-0"><i class="bi bi-search text-muted"></i></span>
+          <input type="text" id="auditSearchInput" class="form-control border-start-0" placeholder="Search actor, ID, details...">
+        </div>
+        <select id="auditPageSize" class="form-select form-select-sm" style="width: 90px;">
+          <option value="10" selected>10 / pg</option>
+          <option value="25">25 / pg</option>
+          <option value="50">50 / pg</option>
+        </select>
+      </div>
+    </div>
+
+    <div class="table-responsive">
+      <table class="table table-hover align-middle mb-0" id="auditLogsTable">
+        <thead class="table-light text-muted small text-uppercase">
+          <tr>
+            <th scope="col" style="width: 195px;">Timestamp (UTC)</th>
+            <th scope="col" style="width: 145px;">Actor</th>
+            <th scope="col" style="width: 170px;">Action</th>
+            <th scope="col" style="width: 130px;">Diagram ID</th>
+            <th scope="col">Details</th>
+            <th scope="col" style="width: 120px;">Client IP</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for log in audit_logs %}
+          <tr class="audit-row"
+              data-action="{{ log.action }}"
+              data-search="{{ (log.actor ~ ' ' ~ log.action ~ ' ' ~ (log.diagram_id or '') ~ ' ' ~ (log.details or ''))|lower }}">
+            <td><span class="small font-monospace text-muted">{{ log.timestamp[:19].replace('T', ' ') }}</span></td>
+            <td><span class="small fw-semibold text-dark">{{ log.actor }}</span></td>
+            <td><span class="badge bg-light text-primary border font-monospace">{{ log.action }}</span></td>
+            <td>
+              {% if log.diagram_id %}
+              <code class="small">{{ log.diagram_id }}</code>
+              {% else %}
+              <span class="text-muted small">-</span>
+              {% endif %}
+            </td>
+            <td><span class="small text-muted">{{ log.details or '-' }}</span></td>
+            <td><span class="small font-monospace text-muted">{{ log.client_ip or '-' }}</span></td>
+          </tr>
+          {% else %}
+          <tr>
+            <td colspan="6" class="text-center py-4 text-muted">
+              <i class="bi bi-journal-x fs-3 d-block mb-1"></i>
+              No audit log entries recorded yet.
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+
+    <div class="d-flex flex-wrap align-items-center justify-content-between gap-3 mt-3 pt-3 border-top">
+      <div class="small text-muted" id="auditPaginationInfo">Showing 0 entries</div>
+      <nav aria-label="Audit logs navigation">
+        <ul class="pagination pagination-sm mb-0" id="auditPaginationNav"></ul>
+      </nav>
+    </div>
+  </div>
+
   {% endif %}
 
 </div>
@@ -866,6 +954,75 @@
       });
     }
   }
+
+  async function reindexSqlStorage() {
+    try {
+      const res = await fetch("/api/admin/reindex", { method: "POST" });
+      if (!res.ok) throw new Error("Re-index failed.");
+      const data = await res.json();
+      Swal.fire({
+        icon: "success",
+        title: "SQL Index Synced",
+        text: `Synchronized ${data.synced_count} diagram(s) from disk.`,
+        timer: 1600,
+        showConfirmButton: false
+      }).then(() => window.location.reload());
+    } catch (err) {
+      Swal.fire({ icon: "error", title: "Re-index Failed", text: err.message });
+    }
+  }
+
+  (function initAuditLogsPagination() {
+    const rows = Array.from(document.querySelectorAll(".audit-row"));
+    const actionSel = document.getElementById("auditActionFilter");
+    const searchInput = document.getElementById("auditSearchInput");
+    const sizeSel = document.getElementById("auditPageSize");
+    const infoEl = document.getElementById("auditPaginationInfo");
+    const navEl = document.getElementById("auditPaginationNav");
+    if (!infoEl || !navEl) return;
+
+    let page = 1;
+    const render = () => {
+      const action = actionSel ? actionSel.value : "";
+      const q = (searchInput ? searchInput.value : "").toLowerCase().trim();
+      const pageSize = parseInt(sizeSel ? sizeSel.value : "10", 10) || 10;
+
+      const matched = rows.filter((r) => {
+        const matchAction = !action || r.dataset.action === action;
+        const matchQ = !q || (r.dataset.search || "").includes(q);
+        return matchAction && matchQ;
+      });
+
+      const totalPages = Math.max(1, Math.ceil(matched.length / pageSize));
+      if (page > totalPages) page = totalPages;
+      const start = (page - 1) * pageSize;
+      const end = start + pageSize;
+
+      rows.forEach((r) => (r.style.display = "none"));
+      matched.slice(start, end).forEach((r) => (r.style.display = ""));
+
+      infoEl.innerText = matched.length === 0
+        ? "Showing 0 entries"
+        : `Showing ${start + 1}-${Math.min(end, matched.length)} of ${matched.length} entries`;
+
+      let navHtml = "";
+      for (let p = 1; p <= totalPages; p++) {
+        navHtml += `<li class="page-item ${p === page ? "active" : ""}"><button type="button" class="page-link" data-audit-page="${p}">${p}</button></li>`;
+      }
+      navEl.innerHTML = navHtml;
+      navEl.querySelectorAll("[data-audit-page]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          page = parseInt(btn.dataset.auditPage, 10);
+          render();
+        });
+      });
+    };
+
+    actionSel?.addEventListener("change", () => { page = 1; render(); });
+    searchInput?.addEventListener("input", () => { page = 1; render(); });
+    sizeSel?.addEventListener("change", () => { page = 1; render(); });
+    render();
+  })();
 </script>
 {% endblock %}
 

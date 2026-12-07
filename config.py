@@ -9,8 +9,10 @@ Includes automatic directory verification and path normalization.
 """
 
 import os
+import re
+from datetime import timedelta
 from pathlib import Path
-from typing import List
+from typing import List, Optional
 
 # Attempt to load dotenv if available
 try:
@@ -65,9 +67,49 @@ STORAGE_AUDIT_LIMIT: int = int(os.getenv("STORAGE_AUDIT_LIMIT", "100"))
 STORAGE_AUDIT_MAX_DAYS: int = int(os.getenv("STORAGE_AUDIT_MAX_DAYS", "0"))
 
 # ------------------------------------------------------------------------------
-# 3. AUTHENTICATION & ACCESS CONTROL
+# 3. DATABASE & AUDIT LOGGING
 # ------------------------------------------------------------------------------
-# Accepted methods: "none", "master-key", "iis-header", "ldap"
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+def parse_retention_timedelta(spec: str) -> Optional[timedelta]:
+    """
+    Parses retention duration strings like '30d', '12h', '7d'.
+    Returns None when retention pruning is disabled ('0', 'none', 'never', '').
+    """
+    cleaned = (spec or "").strip().lower()
+    if not cleaned or cleaned in ("0", "0d", "none", "never", "off"):
+        return None
+    m = re.match(r"^(\d+)\s*([dhm]?)$", cleaned)
+    if not m:
+        return timedelta(days=30)
+    value = int(m.group(1))
+    unit = m.group(2) or "d"
+    if value <= 0:
+        return None
+    if unit == "h":
+        return timedelta(hours=value)
+    if unit == "m":
+        return timedelta(minutes=value)
+    return timedelta(days=value)
+
+
+_default_sqlite_path = (SERVICE_BASE_DIR / "bpmn_architect.db").as_posix()
+DATABASE_URL: str = os.getenv("DATABASE_URL", f"sqlite:///{_default_sqlite_path}").strip()
+BUILD_SYS_TABLES: bool = _env_bool("BUILD_SYS_TABLES", True)
+ENABLE_AUDIT_LOG: bool = _env_bool("ENABLE_AUDIT_LOG", True)
+AUDIT_LOGS_RETENTION: str = os.getenv("AUDIT_LOGS_RETENTION", "30d").strip()
+AUDIT_LOGS_RETENTION_DELTA: Optional[timedelta] = parse_retention_timedelta(AUDIT_LOGS_RETENTION)
+
+
+# ------------------------------------------------------------------------------
+# 4. AUTHENTICATION & ACCESS CONTROL
+# ------------------------------------------------------------------------------
+# Accepted methods: "none", "master-key", "iis-header", "ldap", "iis-ldap"
 AUTH_METHOD: str = os.getenv("AUTH_METHOD", "master-key").lower().strip()
 
 # Master Key
@@ -87,8 +129,35 @@ LDAP_BASE_DN: str = os.getenv("LDAP_BASE_DN", "").strip()
 LDAP_USER_SEARCH_FILTER: str = os.getenv("LDAP_USER_SEARCH_FILTER", "(&(objectClass=user)(sAMAccountName={username}))").strip()
 LDAP_ADMIN_GROUP_DN: str = os.getenv("LDAP_ADMIN_GROUP_DN", "").strip().lower()
 
+# Extended LDAPS / TLS & Hybrid IIS-LDAP Options
+LDAP_USE_SSL: bool = _env_bool("LDAP_USE_SSL", LDAP_SERVER_URL.lower().startswith("ldaps://"))
+LDAP_START_TLS: bool = _env_bool("LDAP_START_TLS", False)
+LDAP_TLS_VALIDATE: bool = _env_bool("LDAP_TLS_VALIDATE", True)
+LDAP_CA_CERT_FILE: str = os.getenv("LDAP_CA_CERT_FILE", "").strip()
+LDAP_NESTED_GROUPS: bool = _env_bool("LDAP_NESTED_GROUPS", True)
+LDAP_STRIP_DOMAIN: bool = _env_bool("LDAP_STRIP_DOMAIN", True)
+LDAP_CACHE_TTL_SEC: int = int(os.getenv("LDAP_CACHE_TTL_SEC", "300"))
+
 # ------------------------------------------------------------------------------
-# 4. COOPERATIVE LOCK & SESSION TIMINGS
+# 5. GOVERNANCE & FEATURE TOGGLES
+# ------------------------------------------------------------------------------
+ALLOW_PRIVATE_DIAGRAMS: bool = _env_bool("ALLOW_PRIVATE_DIAGRAMS", True)
+_default_vis = os.getenv("DEFAULT_DIAGRAM_VISIBILITY", "public").strip().lower()
+DEFAULT_DIAGRAM_VISIBILITY: str = _default_vis if _default_vis in ("public", "private") else "public"
+
+ALLOW_FINAL_LOCKING: bool = _env_bool("ALLOW_FINAL_LOCKING", True)
+_final_policy = os.getenv("FINAL_EDIT_POLICY", "author_or_admin").strip().lower()
+FINAL_EDIT_POLICY: str = _final_policy if _final_policy in ("admin_only", "author_or_admin", "warn_all") else "author_or_admin"
+
+ALLOW_USER_DELETE: bool = _env_bool("ALLOW_USER_DELETE", False)
+ALLOW_PUBLIC_LIBRARY_SEARCH: bool = _env_bool("ALLOW_PUBLIC_LIBRARY_SEARCH", True)
+_virtual_folders = os.getenv("VIRTUAL_FOLDERS", "filter").strip().lower()
+VIRTUAL_FOLDERS: str = _virtual_folders if _virtual_folders in ("filter", "scope") else "filter"
+ENABLE_SVG_ENDPOINT: bool = _env_bool("ENABLE_SVG_ENDPOINT", True)
+ENABLE_SOFT_LOCKS: bool = _env_bool("ENABLE_SOFT_LOCKS", True)
+
+# ------------------------------------------------------------------------------
+# 6. COOPERATIVE LOCK & SESSION TIMINGS
 # ------------------------------------------------------------------------------
 LOCK_HEARTBEAT_SEC: int = int(os.getenv("LOCK_HEARTBEAT_SEC", "15"))
 LOCK_EXPIRY_PAD_SEC: int = int(os.getenv("LOCK_EXPIRY_PAD_SEC", "15"))

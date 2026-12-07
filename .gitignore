@@ -58,6 +58,11 @@ cover/
 
 # Django stuff:
 *.log
+
+# SQLite local database files
+*.db
+*.db-wal
+*.db-shm
 local_settings.py
 db.sqlite3
 db.sqlite3-journal

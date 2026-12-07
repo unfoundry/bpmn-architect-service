@@ -11,8 +11,10 @@ Headless, high-performance microservice providing:
 ==============================================================================
 """
 
+import asyncio
 import time
 import secrets
+from contextlib import asynccontextmanager
 from pathlib import Path
 from datetime import datetime, timezone
 from typing import List, Optional
@@ -25,14 +27,18 @@ from fastapi.staticfiles import StaticFiles
 import config
 from components.models import (
     AuthUser,
+    IdentityResponse,
     CreateDiagramRequest,
     UpdateMetadataRequest,
     SaveDiagramPayload,
     DiagramSummary,
+    FolderSummary,
+    RenameFolderRequest,
     LockActionRequest,
     LockStatusResponse,
 )
-from components.auth import get_current_user, require_admin
+from components.auth import get_current_user, require_admin, resolve_iis_ldap_user
+from components.database import db
 from components.security import validate_bpmn_xml, validate_and_sanitize_svg
 from components.storage import storage, sanitize_diagram_id
 from components.lock_manager import lock_manager
@@ -44,11 +50,44 @@ SERVICE_START_TIME = datetime.now(timezone.utc)
 TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 
+
+async def _audit_retention_loop():
+    """Periodically prunes expired audit logs every 6 hours."""
+    while True:
+        await asyncio.sleep(6 * 3600)
+        try:
+            pruned = db.prune_audit_logs()
+            if pruned:
+                print(f"[Audit Retention] Pruned {pruned} expired audit log entries.")
+        except Exception as exc:
+            print(f"[Audit Retention Warning] Failed to prune audit logs: {exc}")
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    """Initializes SQL tables, syncs disk metadata, and starts audit retention."""
+    db.init_tables()
+    db.sync_from_disk(config.STORAGE_PATH)
+    pruned = db.prune_audit_logs()
+    if pruned:
+        print(f"[Audit Retention] Startup pruned {pruned} expired audit log entries.")
+    retention_task = asyncio.create_task(_audit_retention_loop())
+    try:
+        yield
+    finally:
+        retention_task.cancel()
+        try:
+            await retention_task
+        except asyncio.CancelledError:
+            pass
+
+
 # Initialize FastAPI application
 app = FastAPI(
     title="BPMN Architect Service",
     description="Headless API service for collaborative BPMN diagramming and static rendering",
     version="2.0.0",
+    lifespan=lifespan,
 )
 
 # Static directory mount for service logos, favicons, and assets
@@ -144,6 +183,75 @@ def health_check():
     }
 
 
+def _get_capabilities() -> dict:
+    """Returns active server-side governance and feature flags for the UI."""
+    return {
+        "auth_method": config.AUTH_METHOD,
+        "allow_private_diagrams": config.ALLOW_PRIVATE_DIAGRAMS,
+        "default_diagram_visibility": config.DEFAULT_DIAGRAM_VISIBILITY,
+        "allow_final_locking": config.ALLOW_FINAL_LOCKING,
+        "final_edit_policy": config.FINAL_EDIT_POLICY,
+        "allow_user_delete": config.ALLOW_USER_DELETE,
+        "allow_public_library_search": config.ALLOW_PUBLIC_LIBRARY_SEARCH,
+        "virtual_folders_mode": config.VIRTUAL_FOLDERS,
+        "enable_svg_endpoint": config.ENABLE_SVG_ENDPOINT,
+        "enable_soft_locks": config.ENABLE_SOFT_LOCKS,
+        "enable_audit_log": config.ENABLE_AUDIT_LOG,
+    }
+
+
+def _client_ip(request: Request) -> Optional[str]:
+    forwarded = request.headers.get("X-Forwarded-For")
+    if forwarded:
+        return forwarded.split(",")[0].strip()
+    return request.client.host if request.client else None
+
+
+def _assert_can_view(meta: dict, user: AuthUser) -> None:
+    """Enforces private diagram read access."""
+    if meta.get("visibility") == "private":
+        if not user.is_admin and meta.get("author") != user.username:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Access denied: this diagram is marked as Private.",
+            )
+
+
+def _assert_can_edit(meta: dict, user: AuthUser, allow_unfinalize: bool = False) -> None:
+    """Enforces private visibility and 'Final' lock governance rules."""
+    _assert_can_view(meta, user)
+    if meta.get("is_final") and not allow_unfinalize:
+        policy = config.FINAL_EDIT_POLICY
+        if policy == "admin_only" and not user.is_admin:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="This diagram is marked as Final. Only administrators may edit or re-open it.",
+            )
+        if policy == "author_or_admin" and not user.is_admin and meta.get("author") != user.username:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="This diagram is marked as Final. Only the author or an administrator may edit or re-open it.",
+            )
+
+
+@app.get("/api/identity", response_model=IdentityResponse, tags=["System"])
+async def get_identity(current_user: AuthUser = Depends(get_current_user)):
+    """
+    Resolves the authenticated user's profile, AD groups, role, and active
+    governance/feature flags for the decoupled UI.
+    """
+    return IdentityResponse(
+        username=current_user.username,
+        display_name=current_user.display_name or current_user.username,
+        email=current_user.email,
+        role=current_user.role,
+        is_admin=current_user.is_admin,
+        auth_method=current_user.auth_method,
+        groups=current_user.groups,
+        capabilities=_get_capabilities(),
+    )
+
+
 # ------------------------------------------------------------------------------
 # 2B. ADMINISTRATIVE PORTAL & AUTHENTICATION
 # ------------------------------------------------------------------------------
@@ -179,18 +287,26 @@ async def admin_portal(request: Request):
             else:
                 auth_err = "Invalid Master Key credentials."
 
-    # Strategy 3: IIS Windows Auth Header
-    elif method == "iis-header":
+    # Strategy 3: IIS Windows Auth Header (or Hybrid IIS + LDAPS)
+    elif method in ("iis-header", "iis-ldap"):
         user_header = request.headers.get(config.IIS_HEADER_NAME)
         if user_header and user_header.strip():
             raw_user = user_header.strip()
-            norm = raw_user.lower()
-            short = norm.split("\\")[-1] if "\\" in norm else norm
-            if any(norm == a or short == a for a in config.IIS_ADMIN_USERS):
-                is_authenticated = True
-                current_username = raw_user
+            if method == "iis-ldap":
+                auth_user = resolve_iis_ldap_user(raw_user)
+                if auth_user.is_admin:
+                    is_authenticated = True
+                    current_username = auth_user.display_name or auth_user.username
+                else:
+                    auth_err = f"User '{raw_user}' is not in the authorized AD admin group."
             else:
-                auth_err = f"User '{raw_user}' is authenticated via Windows Auth but not in the admin whitelist."
+                norm = raw_user.lower()
+                short = norm.split("\\")[-1] if "\\" in norm else norm
+                if any(norm == a or short == a for a in config.IIS_ADMIN_USERS):
+                    is_authenticated = True
+                    current_username = raw_user
+                else:
+                    auth_err = f"User '{raw_user}' is authenticated via Windows Auth but not in the admin whitelist."
         else:
             auth_err = f"Missing Windows authentication header '{config.IIS_HEADER_NAME}'."
 
@@ -234,6 +350,8 @@ async def admin_portal(request: Request):
                 "lock_count": 0,
                 "ui_base_url": config.UI_BASE_URL,
                 "storage_path": str(config.STORAGE_PATH),
+                "audit_logs": [],
+                "audit_retention": config.AUDIT_LOGS_RETENTION,
             }
         )
 
@@ -320,6 +438,7 @@ async def admin_portal(request: Request):
                 grp["other_files"].append(f"{p.name} ({size_kb} KB)")
 
     storage_groups = sorted(storage_groups_map.values(), key=lambda g: g["latest_mtime"], reverse=True)
+    audit_logs = db.query_audit_logs(limit=250)
 
     return templates.TemplateResponse(
         request=request,
@@ -331,6 +450,8 @@ async def admin_portal(request: Request):
             "current_user": current_username,
             "diagrams": all_diagrams,
             "storage_groups": storage_groups,
+            "audit_logs": audit_logs,
+            "audit_retention": config.AUDIT_LOGS_RETENTION,
             "total_storage_files_count": total_storage_files_count,
             "storage_audit_limit": config.STORAGE_AUDIT_LIMIT,
             "storage_audit_max_days": config.STORAGE_AUDIT_MAX_DAYS,
@@ -377,17 +498,69 @@ async def admin_logout(response: Response):
 # 3. DIAGRAM LIBRARY & RETRIEVAL
 # ------------------------------------------------------------------------------
 
+@app.get("/api/folders", response_model=List[FolderSummary], tags=["Diagrams"])
+async def list_folders(
+    include_deleted: bool = False,
+    current_user: AuthUser = Depends(get_current_user),
+):
+    """
+    Returns distinct virtual folder paths visible to the authenticated user
+    along with diagram counts per folder.
+    """
+    rows = db.list_folders(
+        username=current_user.username,
+        is_admin=current_user.is_admin,
+        include_deleted=include_deleted if current_user.is_admin else False,
+    )
+    return [FolderSummary(**r) for r in rows]
+
+
+@app.post("/api/folders/rename", tags=["Admin"])
+async def rename_folder(
+    payload: RenameFolderRequest,
+    request: Request,
+    current_user: AuthUser = Depends(require_admin),
+):
+    """
+    Administrative bulk-rename of a virtual folder prefix (e.g. /Clinical/Old -> /Clinical/New).
+    """
+    updated = db.rename_folder(payload.old_path, payload.new_path, config.STORAGE_PATH)
+    db.log_audit(
+        actor=current_user.username,
+        action="RENAME_FOLDER",
+        details=f"old={payload.old_path}, new={payload.new_path}, updated={updated}",
+        client_ip=_client_ip(request),
+    )
+    return {"status": "success", "updated_count": updated}
+
+
 @app.get("/api/diagrams", response_model=List[DiagramSummary], tags=["Diagrams"])
 async def list_diagrams(
     include_deleted: bool = False,
+    q: Optional[str] = None,
+    visibility: Optional[str] = None,
+    folder: Optional[str] = None,
+    recursive: Optional[bool] = None,
     current_user: AuthUser = Depends(get_current_user)
 ):
     """
-    Returns a listing of diagrams stored on disk, merged with active lock status.
+    Returns an indexed listing of diagrams filtered by visibility, virtual folder
+    (exact or recursive, defaulting to VIRTUAL_FOLDERS mode), and optional search query.
     """
-    records = storage.list_diagrams(include_deleted=include_deleted)
-    summaries = []
+    effective_recursive = (config.VIRTUAL_FOLDERS != "scope") if recursive is None else recursive
+    records = db.query_diagrams(
+        username=current_user.username,
+        is_admin=current_user.is_admin,
+        include_deleted=include_deleted if current_user.is_admin else False,
+        search_query=q,
+        visibility=visibility,
+        folder=folder,
+        recursive=effective_recursive,
+    )
+    if not config.ALLOW_PUBLIC_LIBRARY_SEARCH and not current_user.is_admin:
+        records = [r for r in records if r.get("author") == current_user.username]
 
+    summaries = []
     for r in records:
         diagram_id = r["id"]
         lock_status = await lock_manager.get_status(diagram_id)
@@ -400,6 +573,12 @@ async def list_diagrams(
                 project_description=r.get("project_description", ""),
                 author=r.get("author", "unknown"),
                 last_edited_by=r.get("last_edited_by"),
+                visibility=r.get("visibility", "public"),
+                folder_path=r.get("folder_path", "/"),
+                is_final=bool(r.get("is_final", False)),
+                finalized_by=r.get("finalized_by"),
+                finalized_at=r.get("finalized_at"),
+                diagram_type=r.get("diagram_type", "bpmn"),
                 created_at=r.get("created_at", ""),
                 updated_at=r.get("updated_at", ""),
                 is_deleted=r.get("is_deleted", False),
@@ -415,15 +594,20 @@ async def list_diagrams(
 @app.post("/api/diagram/new", response_model=DiagramSummary, tags=["Diagrams"])
 def create_diagram(
     payload: CreateDiagramRequest,
+    request: Request,
     current_user: AuthUser = Depends(get_current_user)
 ):
     """
-    Registers and creates a new BPMN diagram on disk.
-    If initial_xml is supplied, it is validated for authenticity before saving.
+    Registers and creates a new BPMN diagram on disk and in the SQL index.
     """
+    if payload.visibility == "private" and not config.ALLOW_PRIVATE_DIAGRAMS:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Private diagrams are disabled by server configuration.",
+        )
+
     initial_xml = payload.initial_xml
     if initial_xml and initial_xml.strip():
-        # Validate supplied initial XML
         is_valid, err_msg, _ = validate_bpmn_xml(initial_xml.encode("utf-8"))
         if not is_valid:
             raise HTTPException(
@@ -436,7 +620,18 @@ def create_diagram(
         project_name=payload.project_name or "",
         project_description=payload.project_description or "",
         author=current_user.username,
-        initial_xml=initial_xml
+        initial_xml=initial_xml,
+        visibility=payload.visibility,
+        folder_path=payload.folder_path,
+        diagram_type=payload.diagram_type or "bpmn",
+    )
+
+    db.log_audit(
+        actor=current_user.username,
+        action="CREATE_DIAGRAM",
+        diagram_id=meta["id"],
+        details=f"visibility={meta['visibility']}, name={meta['friendly_name']}",
+        client_ip=_client_ip(request),
     )
 
     return DiagramSummary(
@@ -446,6 +641,12 @@ def create_diagram(
         project_description=meta["project_description"],
         author=meta["author"],
         last_edited_by=meta["last_edited_by"],
+        visibility=meta["visibility"],
+        folder_path=meta.get("folder_path", "/"),
+        is_final=meta["is_final"],
+        finalized_by=meta["finalized_by"],
+        finalized_at=meta["finalized_at"],
+        diagram_type=meta["diagram_type"],
         created_at=meta["created_at"],
         updated_at=meta["updated_at"],
         is_deleted=meta["is_deleted"],
@@ -472,6 +673,8 @@ async def get_diagram_metadata(
     if not meta or meta.get("is_deleted", False):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Diagram not found or deleted.")
 
+    _assert_can_view(meta, current_user)
+
     lock_status = await lock_manager.get_status(clean_id)
     svg_exists = storage.read_svg(clean_id) is not None
 
@@ -482,6 +685,12 @@ async def get_diagram_metadata(
         project_description=meta.get("project_description", ""),
         author=meta.get("author", "unknown"),
         last_edited_by=meta.get("last_edited_by"),
+        visibility=meta.get("visibility", "public"),
+        folder_path=meta.get("folder_path", "/"),
+        is_final=bool(meta.get("is_final", False)),
+        finalized_by=meta.get("finalized_by"),
+        finalized_at=meta.get("finalized_at"),
+        diagram_type=meta.get("diagram_type", "bpmn"),
         created_at=meta.get("created_at", ""),
         updated_at=meta.get("updated_at", ""),
         is_deleted=meta.get("is_deleted", False),
@@ -519,6 +728,8 @@ def get_diagram_svg(diagram_id: str):
     Kroki-like endpoint: Returns the pre-rendered, sanitized SVG image for a diagram.
     Can be used directly inside HTML <img> tags, Markdown documents, or wikis.
     """
+    if not config.ENABLE_SVG_ENDPOINT:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="SVG endpoint is disabled.")
     try:
         clean_id = sanitize_diagram_id(diagram_id)
     except ValueError as val_err:
@@ -552,12 +763,13 @@ def get_diagram_svg(diagram_id: str):
 async def save_diagram(
     diagram_id: str,
     payload: SaveDiagramPayload,
+    request: Request,
     current_user: AuthUser = Depends(get_current_user)
 ):
     """
     Dual-save endpoint: Atomically writes both the validated BPMN 2.0 XML
     and the pre-rendered, sanitized SVG image.
-    Verifies that the user holds the active edit token.
+    Verifies governance permissions and that the user holds the active edit token.
     """
     try:
         clean_id = sanitize_diagram_id(diagram_id)
@@ -568,13 +780,16 @@ async def save_diagram(
     if not meta or meta.get("is_deleted", False):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Diagram not found or deleted.")
 
+    _assert_can_edit(meta, current_user)
+
     # Step 1: Lock Verification
-    lock_state = await lock_manager.get_status(clean_id)
-    if lock_state["is_locked"] and lock_state["locked_by"] != current_user.username:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail=f"Cannot save: Diagram is currently locked by '{lock_state['locked_by']}'."
-        )
+    if config.ENABLE_SOFT_LOCKS:
+        lock_state = await lock_manager.get_status(clean_id)
+        if lock_state["is_locked"] and lock_state["locked_by"] != current_user.username:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Cannot save: Diagram is currently locked by '{lock_state['locked_by']}'."
+            )
 
     # Step 2: Validate BPMN XML (XXE, entity expansion & schema protection)
     xml_bytes = payload.bpmn_xml.encode("utf-8")
@@ -599,6 +814,22 @@ async def save_diagram(
         metadata_updates["project_name"] = payload.project_name
     if payload.project_description is not None:
         metadata_updates["project_description"] = payload.project_description
+    if payload.folder_path is not None:
+        metadata_updates["folder_path"] = payload.folder_path
+    if payload.visibility in ("public", "private"):
+        if payload.visibility == "private" and not config.ALLOW_PRIVATE_DIAGRAMS:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Private diagrams are disabled.")
+        if not current_user.is_admin and meta.get("author") != current_user.username:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only the author or an admin may change visibility.")
+        metadata_updates["visibility"] = payload.visibility
+    if payload.is_final is not None:
+        if not config.ALLOW_FINAL_LOCKING:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Final locking is disabled.")
+        if not current_user.is_admin and meta.get("author") != current_user.username:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only the author or an admin may change Final status.")
+        metadata_updates["is_final"] = payload.is_final
+        metadata_updates["finalized_by"] = current_user.username if payload.is_final else None
+        metadata_updates["finalized_at"] = datetime.now(timezone.utc).isoformat() if payload.is_final else None
 
     updated_meta = storage.save_diagram(
         diagram_id=clean_id,
@@ -608,8 +839,17 @@ async def save_diagram(
         metadata_updates=metadata_updates if metadata_updates else None
     )
 
+    db.log_audit(
+        actor=current_user.username,
+        action="SAVE_FINAL_OVERRIDE" if meta.get("is_final") else "SAVE_DIAGRAM",
+        diagram_id=clean_id,
+        details=f"has_svg={sanitized_svg is not None}",
+        client_ip=_client_ip(request),
+    )
+
     # Step 5: Extend active lock upon successful save
-    await lock_manager.acquire_lock(clean_id, current_user.username)
+    if config.ENABLE_SOFT_LOCKS:
+        await lock_manager.acquire_lock(clean_id, current_user.username)
 
     return {
         "status": "success",
@@ -623,15 +863,22 @@ async def save_diagram(
 def update_diagram_metadata(
     diagram_id: str,
     payload: UpdateMetadataRequest,
+    request: Request,
     current_user: AuthUser = Depends(get_current_user)
 ):
     """
-    Updates descriptive metadata (process name, flow name, description).
+    Updates descriptive metadata, visibility, and Final governance state.
     """
     try:
         clean_id = sanitize_diagram_id(diagram_id)
     except ValueError as val_err:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(val_err))
+
+    meta = storage.get_metadata(clean_id)
+    if not meta:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Diagram not found.")
+
+    _assert_can_edit(meta, current_user, allow_unfinalize=(payload.is_final is False))
 
     updates = {}
     if payload.friendly_name is not None:
@@ -640,10 +887,35 @@ def update_diagram_metadata(
         updates["project_name"] = payload.project_name
     if payload.project_description is not None:
         updates["project_description"] = payload.project_description
+    if payload.folder_path is not None:
+        updates["folder_path"] = payload.folder_path
+
+    if payload.visibility is not None:
+        if payload.visibility not in ("public", "private"):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Visibility must be 'public' or 'private'.")
+        if payload.visibility == "private" and not config.ALLOW_PRIVATE_DIAGRAMS:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Private diagrams are disabled.")
+        if not current_user.is_admin and meta.get("author") != current_user.username:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only the author or an admin may change visibility.")
+        updates["visibility"] = payload.visibility
+
+    if payload.is_final is not None:
+        if not config.ALLOW_FINAL_LOCKING:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Final locking is disabled.")
+        if not current_user.is_admin and meta.get("author") != current_user.username:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only the author or an admin may change Final status.")
+        updates["is_final"] = payload.is_final
+        updates["finalized_by"] = current_user.username if payload.is_final else None
+        updates["finalized_at"] = datetime.now(timezone.utc).isoformat() if payload.is_final else None
 
     result = storage.update_metadata(clean_id, updates, editor=current_user.username)
-    if not result:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Diagram not found.")
+    db.log_audit(
+        actor=current_user.username,
+        action="UPDATE_METADATA",
+        diagram_id=clean_id,
+        details=", ".join(f"{k}={v}" for k, v in updates.items()),
+        client_ip=_client_ip(request),
+    )
 
     return {"status": "success", "metadata": result}
 
@@ -651,6 +923,7 @@ def update_diagram_metadata(
 @app.post("/api/diagram/{diagram_id}/delete", tags=["Diagram Operations"])
 async def delete_diagram(
     diagram_id: str,
+    request: Request,
     current_user: AuthUser = Depends(get_current_user)
 ):
     """
@@ -665,8 +938,13 @@ async def delete_diagram(
     if not meta:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Diagram not found.")
 
-    # Only diagram author or admin can delete
-    if meta.get("author") != current_user.username and not current_user.is_admin:
+    if not config.ALLOW_USER_DELETE:
+        if not current_user.is_admin:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Diagram deletion is restricted to administrators."
+            )
+    elif meta.get("author") != current_user.username and not current_user.is_admin:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Only the author or an administrator may delete this diagram."
@@ -674,6 +952,13 @@ async def delete_diagram(
 
     storage.soft_delete(clean_id, editor=current_user.username)
     await lock_manager.release_lock(clean_id, current_user.username, force=True)
+    db.log_audit(
+        actor=current_user.username,
+        action="DELETE_DIAGRAM",
+        diagram_id=clean_id,
+        details=f"name={meta.get('friendly_name', clean_id)}",
+        client_ip=_client_ip(request),
+    )
 
     return {"status": "deleted", "id": clean_id}
 
@@ -681,6 +966,7 @@ async def delete_diagram(
 @app.post("/api/diagram/{diagram_id}/restore", tags=["Diagram Operations"])
 async def restore_diagram(
     diagram_id: str,
+    request: Request,
     current_user: AuthUser = Depends(require_admin)
 ):
     """
@@ -695,8 +981,48 @@ async def restore_diagram(
     if not meta:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Diagram not found.")
 
-    res = storage.update_metadata(clean_id, {"is_deleted": False}, editor=current_user.username)
+    storage.update_metadata(clean_id, {"is_deleted": False}, editor=current_user.username)
+    db.log_audit(
+        actor=current_user.username,
+        action="RESTORE_DIAGRAM",
+        diagram_id=clean_id,
+        details=f"name={meta.get('friendly_name', clean_id)}",
+        client_ip=_client_ip(request),
+    )
     return {"status": "restored", "id": clean_id, "friendly_name": meta.get("friendly_name", clean_id)}
+
+
+# ------------------------------------------------------------------------------
+# 4B. ADMINISTRATIVE AUDIT LOGS & STORAGE REINDEX
+# ------------------------------------------------------------------------------
+
+@app.get("/api/admin/audit-logs", tags=["Admin"])
+async def get_audit_logs(
+    limit: int = 100,
+    offset: int = 0,
+    action: Optional[str] = None,
+    diagram_id: Optional[str] = None,
+    actor: Optional[str] = None,
+    current_user: AuthUser = Depends(require_admin),
+):
+    """Returns paginated audit log entries for administrative review."""
+    return db.query_audit_logs(limit=limit, offset=offset, action=action, diagram_id=diagram_id, actor=actor)
+
+
+@app.post("/api/admin/reindex", tags=["Admin"])
+async def admin_reindex_storage(
+    request: Request,
+    current_user: AuthUser = Depends(require_admin),
+):
+    """Synchronizes all disk JSON metadata files into the SQL index."""
+    synced = db.sync_from_disk(config.STORAGE_PATH)
+    db.log_audit(
+        actor=current_user.username,
+        action="REINDEX_STORAGE",
+        details=f"synced={synced}",
+        client_ip=_client_ip(request),
+    )
+    return {"status": "success", "synced_count": synced}
 
 
 # ------------------------------------------------------------------------------
@@ -724,6 +1050,9 @@ async def handle_lock_action(
     action = payload.action
 
     if action == "acquire":
+        meta = storage.get_metadata(clean_id)
+        if meta and not meta.get("is_deleted", False):
+            _assert_can_edit(meta, current_user)
         res = await lock_manager.acquire_lock(clean_id, current_user.username)
     elif action == "heartbeat":
         res = await lock_manager.heartbeat(clean_id, current_user.username)
@@ -789,6 +1118,7 @@ async def ping_presence(
 @app.post("/api/diagram/{diagram_id}/unlock", tags=["Lock & Presence"])
 async def admin_force_unlock(
     diagram_id: str,
+    request: Request,
     current_user: AuthUser = Depends(require_admin)
 ):
     """
@@ -800,6 +1130,12 @@ async def admin_force_unlock(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(val_err))
 
     res = await lock_manager.release_lock(clean_id, current_user.username, force=True)
+    db.log_audit(
+        actor=current_user.username,
+        action="FORCE_UNLOCK",
+        diagram_id=clean_id,
+        client_ip=_client_ip(request),
+    )
     return res
 
 

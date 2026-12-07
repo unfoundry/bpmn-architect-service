@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import List, Optional, Dict, Any, Tuple
 
 import config
+from components.database import db, normalize_folder_path
 
 
 # Whitelist pattern for diagram IDs: alphanumeric, dashes, and underscores only
@@ -87,7 +88,10 @@ class StorageManager:
         project_description: str,
         author: str,
         initial_xml: Optional[str] = None,
-        custom_id: Optional[str] = None
+        custom_id: Optional[str] = None,
+        visibility: Optional[str] = None,
+        folder_path: Optional[str] = None,
+        diagram_type: str = "bpmn",
     ) -> Dict[str, Any]:
         """
         Initializes a brand-new diagram on disk with metadata and default BPMN XML.
@@ -121,6 +125,10 @@ class StorageManager:
         # Write .bpmn file
         self._atomic_write_text(bpmn_file, initial_xml)
 
+        resolved_visibility = config.DEFAULT_DIAGRAM_VISIBILITY
+        if config.ALLOW_PRIVATE_DIAGRAMS and visibility in ("public", "private"):
+            resolved_visibility = visibility
+
         # Create metadata structure
         metadata = {
             "id": diagram_id,
@@ -129,13 +137,21 @@ class StorageManager:
             "project_description": project_description.strip() if project_description else "",
             "author": author,
             "last_edited_by": author,
+            "visibility": resolved_visibility,
+            "folder_path": normalize_folder_path(folder_path),
+            "is_final": False,
+            "finalized_by": None,
+            "finalized_at": None,
+            "diagram_type": diagram_type or "bpmn",
             "created_at": now_iso,
             "updated_at": now_iso,
             "is_deleted": False,
+            "has_svg": False,
         }
 
-        # Write .json metadata file
+        # Write .json metadata file & sync SQL index
         self._atomic_write_text(meta_file, json.dumps(metadata, indent=2))
+        db.upsert_diagram(metadata)
 
         return metadata
 
@@ -164,15 +180,29 @@ class StorageManager:
             return None
 
         # Apply permitted updates
-        for field in ("friendly_name", "project_name", "project_description", "is_deleted"):
+        for field in (
+            "friendly_name",
+            "project_name",
+            "project_description",
+            "is_deleted",
+            "visibility",
+            "folder_path",
+            "is_final",
+            "finalized_by",
+            "finalized_at",
+        ):
             if field in updates and updates[field] is not None:
                 meta[field] = updates[field]
 
+        if "folder_path" in meta and meta["folder_path"] is not None:
+            meta["folder_path"] = normalize_folder_path(meta["folder_path"])
         meta["last_edited_by"] = editor
         meta["updated_at"] = datetime.now(timezone.utc).isoformat()
 
-        _, _, meta_file = self._get_paths(diagram_id)
+        _, svg_file, meta_file = self._get_paths(diagram_id)
+        meta["has_svg"] = svg_file.exists()
         self._atomic_write_text(meta_file, json.dumps(meta, indent=2))
+        db.upsert_diagram(meta)
         return meta
 
     def save_diagram(
@@ -210,14 +240,27 @@ class StorageManager:
             }
 
         if metadata_updates:
-            for k in ("friendly_name", "project_name", "project_description"):
+            for k in (
+                "friendly_name",
+                "project_name",
+                "project_description",
+                "visibility",
+                "folder_path",
+                "is_final",
+                "finalized_by",
+                "finalized_at",
+            ):
                 if k in metadata_updates and metadata_updates[k] is not None:
                     meta[k] = metadata_updates[k]
 
+        if "folder_path" in meta and meta["folder_path"] is not None:
+            meta["folder_path"] = normalize_folder_path(meta["folder_path"])
         meta["last_edited_by"] = editor
         meta["updated_at"] = datetime.now(timezone.utc).isoformat()
+        meta["has_svg"] = svg_file.exists()
 
         self._atomic_write_text(meta_file, json.dumps(meta, indent=2))
+        db.upsert_diagram(meta)
         return meta
 
     def read_bpmn(self, diagram_id: str) -> Optional[str]:
@@ -278,8 +321,10 @@ class StorageManager:
         meta["is_deleted"] = True
         meta["last_edited_by"] = editor
         meta["updated_at"] = datetime.now(timezone.utc).isoformat()
-        _, _, meta_file = self._get_paths(diagram_id)
+        _, svg_file, meta_file = self._get_paths(diagram_id)
+        meta["has_svg"] = svg_file.exists()
         self._atomic_write_text(meta_file, json.dumps(meta, indent=2))
+        db.upsert_diagram(meta)
         return True
 
 

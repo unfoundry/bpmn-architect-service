@@ -22,11 +22,29 @@ class AuthUser(BaseModel):
     """
     username: str = Field(..., description="Unique username or domain account")
     role: str = Field(..., description="Assigned role: 'admin', 'editor', or 'viewer'")
-    auth_method: str = Field(..., description="Method used to authenticate: 'master-key', 'iis-header', 'ldap', 'none'")
+    auth_method: str = Field(..., description="Method used to authenticate: 'master-key', 'iis-header', 'ldap', 'iis-ldap', 'none'")
+    display_name: Optional[str] = Field(None, description="Friendly display name (e.g. from Active Directory)")
+    email: Optional[str] = Field(None, description="Email address (e.g. from Active Directory)")
+    groups: List[str] = Field(default_factory=list, description="Resolved directory group DNs")
 
     @property
     def is_admin(self) -> bool:
         return self.role == "admin"
+
+
+class IdentityResponse(BaseModel):
+    """
+    Returned by GET /api/identity so the static UI knows who is logged in
+    and which server-side governance/feature flags are active.
+    """
+    username: str
+    display_name: str
+    email: Optional[str] = None
+    role: str
+    is_admin: bool
+    auth_method: str
+    groups: List[str] = Field(default_factory=list)
+    capabilities: Dict[str, Any] = Field(default_factory=dict)
 
 
 # ------------------------------------------------------------------------------
@@ -41,6 +59,9 @@ class CreateDiagramRequest(BaseModel):
     project_name: Optional[str] = Field("", max_length=120, description="Parent process or project name")
     project_description: Optional[str] = Field("", max_length=1000, description="Optional description of the process")
     initial_xml: Optional[str] = Field(None, description="Optional custom initial BPMN XML string")
+    visibility: Optional[str] = Field(None, description="Diagram visibility: 'public' or 'private'")
+    folder_path: Optional[str] = Field("/", max_length=500, description="Virtual folder path (e.g. '/Clinical/Emergency')")
+    diagram_type: Optional[str] = Field("bpmn", description="Diagram notation type: 'bpmn' or 'dmn'")
 
 
 class UpdateMetadataRequest(BaseModel):
@@ -50,6 +71,9 @@ class UpdateMetadataRequest(BaseModel):
     friendly_name: Optional[str] = Field(None, min_length=1, max_length=120)
     project_name: Optional[str] = Field(None, max_length=120)
     project_description: Optional[str] = Field(None, max_length=1000)
+    visibility: Optional[str] = Field(None, description="Diagram visibility: 'public' or 'private'")
+    folder_path: Optional[str] = Field(None, max_length=500, description="Virtual folder path")
+    is_final: Optional[bool] = Field(None, description="Whether diagram is marked as Final")
 
 
 class SaveDiagramPayload(BaseModel):
@@ -62,6 +86,9 @@ class SaveDiagramPayload(BaseModel):
     friendly_name: Optional[str] = Field(None, max_length=120)
     project_name: Optional[str] = Field(None, max_length=120)
     project_description: Optional[str] = Field(None, max_length=1000)
+    visibility: Optional[str] = Field(None, description="Diagram visibility: 'public' or 'private'")
+    folder_path: Optional[str] = Field(None, max_length=500, description="Virtual folder path")
+    is_final: Optional[bool] = Field(None, description="Whether diagram is marked as Final")
 
 
 class DiagramSummary(BaseModel):
@@ -74,12 +101,44 @@ class DiagramSummary(BaseModel):
     project_description: str
     author: str
     last_edited_by: Optional[str] = None
+    visibility: str = "public"
+    folder_path: str = "/"
+    is_final: bool = False
+    finalized_by: Optional[str] = None
+    finalized_at: Optional[str] = None
+    diagram_type: str = "bpmn"
     created_at: str
     updated_at: str
     is_deleted: bool = False
     has_svg: bool = False
     locked_by: Optional[str] = None
     lock_expires_in_sec: Optional[int] = None
+
+
+class FolderSummary(BaseModel):
+    """Virtual folder path and count of visible diagrams."""
+    path: str
+    count: int
+
+
+class RenameFolderRequest(BaseModel):
+    """Payload to rename or move a virtual folder prefix."""
+    old_path: str = Field(..., min_length=1, max_length=500)
+    new_path: str = Field(..., min_length=1, max_length=500)
+    locked_by: Optional[str] = None
+    lock_expires_in_sec: Optional[int] = None
+
+
+class FolderSummary(BaseModel):
+    """Virtual folder path and count of visible diagrams."""
+    path: str
+    count: int
+
+
+class RenameFolderRequest(BaseModel):
+    """Payload to rename or move a virtual folder prefix."""
+    old_path: str = Field(..., min_length=1, max_length=500)
+    new_path: str = Field(..., min_length=1, max_length=500)
 
 
 # ------------------------------------------------------------------------------

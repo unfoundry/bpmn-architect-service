@@ -23,3 +23,7 @@ defusedxml>=0.7.1
 
 # Enterprise Authentication: LDAP / Active Directory support
 ldap3>=2.9.1
+
+# Database Indexing & Audit Persistence (SQLite built-in; pyodbc optional for SQL Server)
+sqlalchemy>=2.0.0
+# pyodbc>=5.0.0

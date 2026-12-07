@@ -2,7 +2,7 @@
 ==============================================================================
 BPMN Architect Service - Authentication & Authorization Provider
 ==============================================================================
-Provides enterprise authentication handling supporting four distinct strategies:
+Provides enterprise authentication handling supporting five strategies:
 
 1. 'none'        : Open development mode with full administrative privileges.
 2. 'master-key'  : Shared secret header (X-Master-Key or Bearer <token>).
@@ -13,11 +13,16 @@ Provides enterprise authentication handling supporting four distinct strategies:
 4. 'ldap'        : Authenticates via Active Directory / OpenLDAP using HTTP Basic
                    Auth credentials. Checks memberOf against LDAP_ADMIN_GROUP_DN
                    to grant admin privileges.
+5. 'iis-ldap'    : Hybrid NHS/Enterprise mode. Trusts the Windows identity header
+                   injected by IIS ARR (X-Forwarded-User) and resolves displayName,
+                   email, and AD group membership over LDAPS with TTL caching.
 ==============================================================================
 """
 
+import ssl
+import time
 import secrets
-from typing import Optional
+from typing import Dict, List, Optional, Tuple
 from fastapi import Request, HTTPException, Security, status
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 
@@ -29,78 +34,235 @@ basic_security = HTTPBasic(auto_error=False)
 
 # Optional ldap3 import
 try:
-    from ldap3 import Server, Connection, ALL, SUBTREE
+    from ldap3 import Server, Connection, ALL, SUBTREE, Tls
     HAS_LDAP3 = True
 except ImportError:
     HAS_LDAP3 = False
 
+# In-memory TTL cache for LDAP user resolutions: {cache_key: (expires_at, AuthUser)}
+_LDAP_USER_CACHE: Dict[str, Tuple[float, AuthUser]] = {}
 
-def _verify_ldap_credentials(username: str, password: str) -> Optional[AuthUser]:
+
+def clear_ldap_cache() -> None:
+    """Clears the in-memory LDAP identity cache."""
+    _LDAP_USER_CACHE.clear()
+
+
+def _escape_ldap_filter(value: str) -> str:
+    """Escapes special characters in LDAP search filter values (RFC 4515)."""
+    replacements = {
+        "\\": r"\5c",
+        "*": r"\2a",
+        "(": r"\28",
+        ")": r"\29",
+        "\x00": r"\00",
+    }
+    return "".join(replacements.get(ch, ch) for ch in value)
+
+
+def _normalize_username(raw_username: str) -> str:
+    """Strips DOMAIN\\ or @domain from Windows usernames when LDAP_STRIP_DOMAIN is enabled."""
+    cleaned = raw_username.strip()
+    if not config.LDAP_STRIP_DOMAIN:
+        return cleaned
+    if "\\" in cleaned:
+        cleaned = cleaned.split("\\")[-1]
+    if "@" in cleaned:
+        cleaned = cleaned.split("@", 1)[0]
+    return cleaned.strip()
+
+
+def _build_ldap_server() -> "Server":
+    """Constructs an ldap3 Server configured for LDAPS / StartTLS / custom Trust CA."""
+    tls_config = None
+    if config.LDAP_USE_SSL or config.LDAP_START_TLS:
+        validate = ssl.CERT_REQUIRED if config.LDAP_TLS_VALIDATE else ssl.CERT_NONE
+        tls_kwargs = {"validate": validate}
+        if config.LDAP_CA_CERT_FILE:
+            tls_kwargs["ca_certs_file"] = config.LDAP_CA_CERT_FILE
+        tls_config = Tls(**tls_kwargs)
+
+    return Server(
+        config.LDAP_SERVER_URL,
+        use_ssl=config.LDAP_USE_SSL,
+        tls=tls_config,
+        get_info=ALL,
+        connect_timeout=5,
+    )
+
+
+def _is_iis_admin(raw_username: str) -> bool:
+    """Checks whether raw or short username matches IIS_ADMIN_USERS."""
+    normalized = raw_username.strip().lower()
+    short = normalized.split("\\")[-1] if "\\" in normalized else normalized
+    return any(normalized == a or short == a for a in config.IIS_ADMIN_USERS)
+
+
+def _check_nested_admin_group(conn: "Connection", user_dn: str) -> bool:
     """
-    Validates user credentials against the configured LDAP / Active Directory server.
-    Checks group membership to determine if the user is an admin.
+    Uses Active Directory's LDAP_MATCHING_RULE_IN_CHAIN (1.2.840.113556.1.4.1941)
+    to verify transitive membership in LDAP_ADMIN_GROUP_DN.
+    """
+    if not config.LDAP_ADMIN_GROUP_DN:
+        return False
+    escaped_dn = _escape_ldap_filter(user_dn)
+    escaped_grp = _escape_ldap_filter(config.LDAP_ADMIN_GROUP_DN)
+    nested_filter = f"(&(distinguishedName={escaped_dn})(memberOf:1.2.840.113556.1.4.1941:={escaped_grp}))"
+    conn.search(
+        search_base=config.LDAP_BASE_DN,
+        search_filter=nested_filter,
+        search_scope=SUBTREE,
+        attributes=["distinguishedName"],
+    )
+    return bool(conn.entries)
+
+
+def _lookup_ldap_user(
+    raw_username: str,
+    password: Optional[str] = None,
+    verify_password: bool = True,
+    auth_method: str = "ldap",
+) -> Optional[AuthUser]:
+    """
+    Queries Active Directory / LDAP for a user's profile and group membership.
+    When `verify_password=False` (used by hybrid `iis-ldap` mode), trusts the
+    upstream IIS Windows Authentication identity and only resolves AD attributes/groups.
     """
     if not HAS_LDAP3:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="LDAP authentication is enabled in configuration, but the 'ldap3' package is not installed."
+            detail="LDAP authentication is enabled in configuration, but the 'ldap3' package is not installed.",
         )
 
     if not config.LDAP_SERVER_URL or not config.LDAP_BASE_DN:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="LDAP_SERVER_URL or LDAP_BASE_DN is not configured in service environment."
+            detail="LDAP_SERVER_URL or LDAP_BASE_DN is not configured in service environment.",
         )
 
+    lookup_name = _normalize_username(raw_username)
+
     try:
-        server = Server(config.LDAP_SERVER_URL, get_info=ALL, connect_timeout=5)
-        
-        # Step 1: Bind with service account (if configured) or direct bind
+        server = _build_ldap_server()
+
         if config.LDAP_BIND_DN and config.LDAP_BIND_PASSWORD:
-            service_conn = Connection(server, user=config.LDAP_BIND_DN, password=config.LDAP_BIND_PASSWORD, auto_bind=True)
-            # Search for the user's distinguished name (DN) and memberOf groups
-            search_filter = config.LDAP_USER_SEARCH_FILTER.replace("{username}", username)
+            service_conn = Connection(
+                server,
+                user=config.LDAP_BIND_DN,
+                password=config.LDAP_BIND_PASSWORD,
+                auto_bind=False,
+            )
+            if config.LDAP_START_TLS and not config.LDAP_USE_SSL:
+                service_conn.open()
+                service_conn.start_tls()
+            service_conn.bind()
+
+            safe_user = _escape_ldap_filter(lookup_name)
+            search_filter = config.LDAP_USER_SEARCH_FILTER.replace("{username}", safe_user)
             service_conn.search(
                 search_base=config.LDAP_BASE_DN,
                 search_filter=search_filter,
                 search_scope=SUBTREE,
-                attributes=["distinguishedName", "memberOf", "sAMAccountName", "mail"]
+                attributes=["distinguishedName", "memberOf", "sAMAccountName", "displayName", "mail"],
             )
-            
+
             if not service_conn.entries:
                 service_conn.unbind()
-                return None  # User not found in directory
-            
+                return None
+
             user_entry = service_conn.entries[0]
             user_dn = str(user_entry.distinguishedName)
-            member_of = [str(g).lower() for g in getattr(user_entry, "memberOf", [])]
-            service_conn.unbind()
-            
-            # Step 2: Attempt user bind with user's DN and supplied password
-            user_conn = Connection(server, user=user_dn, password=password)
-            if not user_conn.bind():
-                return None  # Invalid password
-            user_conn.unbind()
-            
-            # Step 3: Determine admin role based on AD Group membership
+            member_of: List[str] = [str(g).lower() for g in getattr(user_entry, "memberOf", [])]
+            display_name = str(getattr(user_entry, "displayName", "") or "") or lookup_name
+            email = str(getattr(user_entry, "mail", "") or "") or None
+
             is_admin = False
             if config.LDAP_ADMIN_GROUP_DN:
                 is_admin = any(config.LDAP_ADMIN_GROUP_DN in group_dn for group_dn in member_of)
+                if not is_admin and config.LDAP_NESTED_GROUPS:
+                    is_admin = _check_nested_admin_group(service_conn, user_dn)
 
-            role = "admin" if is_admin else "editor"
-            return AuthUser(username=username, role=role, auth_method="ldap")
+            service_conn.unbind()
+
+            if verify_password:
+                user_conn = Connection(server, user=user_dn, password=password or "", auto_bind=False)
+                if config.LDAP_START_TLS and not config.LDAP_USE_SSL:
+                    user_conn.open()
+                    user_conn.start_tls()
+                if not user_conn.bind():
+                    return None
+                user_conn.unbind()
+
+            if not is_admin and auth_method == "iis-ldap":
+                is_admin = _is_iis_admin(raw_username)
+
+            return AuthUser(
+                username=raw_username.strip(),
+                role="admin" if is_admin else "editor",
+                auth_method=auth_method,
+                display_name=display_name,
+                email=email,
+                groups=member_of,
+            )
 
         else:
-            # Direct bind attempt using username and base DN
-            user_conn = Connection(server, user=f"{username}@{config.LDAP_BASE_DN}", password=password)
-            if not user_conn.bind():
-                return None
-            user_conn.unbind()
-            return AuthUser(username=username, role="editor", auth_method="ldap")
+            if verify_password:
+                user_conn = Connection(server, user=f"{lookup_name}@{config.LDAP_BASE_DN}", password=password or "")
+                if not user_conn.bind():
+                    return None
+                user_conn.unbind()
+            is_admin = _is_iis_admin(raw_username) if auth_method == "iis-ldap" else False
+            return AuthUser(
+                username=raw_username.strip(),
+                role="admin" if is_admin else "editor",
+                auth_method=auth_method,
+                display_name=lookup_name,
+            )
 
+    except HTTPException:
+        raise
     except Exception as ldap_err:
         print(f"[Auth LDAP Error] Failed during LDAP query: {ldap_err}")
         return None
+
+
+def _verify_ldap_credentials(username: str, password: str) -> Optional[AuthUser]:
+    """Validates username + password against LDAP/AD."""
+    return _lookup_ldap_user(username, password=password, verify_password=True, auth_method="ldap")
+
+
+def resolve_iis_ldap_user(raw_username: str) -> AuthUser:
+    """
+    Resolves an IIS-authenticated Windows user via LDAPS with TTL caching.
+    Falls back to IIS_ADMIN_USERS whitelist if AD lookup fails or is unconfigured.
+    """
+    cache_key = raw_username.strip().lower()
+    now = time.time()
+    if config.LDAP_CACHE_TTL_SEC > 0 and cache_key in _LDAP_USER_CACHE:
+        expires_at, cached_user = _LDAP_USER_CACHE[cache_key]
+        if now < expires_at:
+            return cached_user
+
+    resolved = None
+    if config.LDAP_SERVER_URL and config.LDAP_BASE_DN and config.LDAP_BIND_DN:
+        try:
+            resolved = _lookup_ldap_user(raw_username, verify_password=False, auth_method="iis-ldap")
+        except HTTPException:
+            resolved = None
+
+    if resolved is None:
+        short = _normalize_username(raw_username)
+        resolved = AuthUser(
+            username=raw_username.strip(),
+            role="admin" if _is_iis_admin(raw_username) else "editor",
+            auth_method="iis-ldap",
+            display_name=short,
+        )
+
+    if config.LDAP_CACHE_TTL_SEC > 0:
+        _LDAP_USER_CACHE[cache_key] = (now + config.LDAP_CACHE_TTL_SEC, resolved)
+
+    return resolved
 
 
 async def get_current_user(
@@ -117,30 +279,20 @@ async def get_current_user(
     # 1. OPEN / DEV MODE
     # --------------------------------------------------------------------------
     if method == "none":
-        # Allow optional X-Username override for testing multi-user flows in dev mode
         dev_username = request.headers.get("X-Username", "dev-user").strip() or "dev-user"
-        return AuthUser(username=dev_username, role="admin", auth_method="none")
+        return AuthUser(username=dev_username, role="admin", auth_method="none", display_name=dev_username)
 
     # --------------------------------------------------------------------------
     # 2. MASTER KEY AUTHENTICATION
     # --------------------------------------------------------------------------
     elif method == "master-key":
-        # Check X-Master-Key header first
-        provided_key = request.headers.get("X-Master-Key")
-
-        # Check Authorization Bearer header as secondary option
-        if not provided_key:
-            auth_header = request.headers.get("Authorization", "")
-            if auth_header.startswith("Bearer "):
-                provided_key = auth_header[7:].strip()
-
-        # Check cookie (for browser sessions in admin portal)
-        if not provided_key:
-            provided_key = request.cookies.get("bpmn_master_key")
-
-        # Check query param (convenient for deep links)
-        if not provided_key:
-            provided_key = request.query_params.get("key")
+        provided_key = (
+            request.headers.get("X-Master-Key")
+            or (request.headers.get("Authorization", "")[7:].strip()
+                if request.headers.get("Authorization", "").startswith("Bearer ") else None)
+            or request.cookies.get("bpmn_master_key")
+            or request.query_params.get("key")
+        )
 
         if not provided_key:
             raise HTTPException(
@@ -149,16 +301,19 @@ async def get_current_user(
                 headers={"WWW-Authenticate": "Bearer"}
             )
 
-        # Constant-time comparison to prevent timing attacks
         if not secrets.compare_digest(provided_key, config.MASTER_KEY):
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid master key credentials."
             )
 
-        # Allow user to identify as a specific named editor while authenticating via master key
         acting_user = request.headers.get("X-Username") or request.cookies.get("bpmn_user") or "master-admin"
-        return AuthUser(username=acting_user.strip(), role="admin", auth_method="master-key")
+        return AuthUser(
+            username=acting_user.strip(),
+            role="admin",
+            auth_method="master-key",
+            display_name=acting_user.strip(),
+        )
 
     # --------------------------------------------------------------------------
     # 3. IIS / REVERSE PROXY IDENTITY HEADER
@@ -172,21 +327,28 @@ async def get_current_user(
             )
 
         username = user_header.strip()
-        normalized_username = username.lower()
-
-        # Check against admin list (matches either full DOMAIN\\user or just user)
-        is_admin = False
-        user_short = normalized_username.split("\\")[-1] if "\\" in normalized_username else normalized_username
-        for admin_entry in config.IIS_ADMIN_USERS:
-            if normalized_username == admin_entry or user_short == admin_entry:
-                is_admin = True
-                break
-
-        role = "admin" if is_admin else "editor"
-        return AuthUser(username=username, role=role, auth_method="iis-header")
+        role = "admin" if _is_iis_admin(username) else "editor"
+        return AuthUser(
+            username=username,
+            role=role,
+            auth_method="iis-header",
+            display_name=_normalize_username(username),
+        )
 
     # --------------------------------------------------------------------------
-    # 4. LDAP / ACTIVE DIRECTORY BASIC AUTH
+    # 4. HYBRID IIS + LDAPS GROUP RESOLUTION
+    # --------------------------------------------------------------------------
+    elif method == "iis-ldap":
+        user_header = request.headers.get(config.IIS_HEADER_NAME)
+        if not user_header or not user_header.strip():
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail=f"Missing identity header '{config.IIS_HEADER_NAME}'. Ensure Windows Auth is enabled in IIS."
+            )
+        return resolve_iis_ldap_user(user_header.strip())
+
+    # --------------------------------------------------------------------------
+    # 5. LDAP / ACTIVE DIRECTORY BASIC AUTH
     # --------------------------------------------------------------------------
     elif method == "ldap":
         if not credentials:
@@ -223,4 +385,3 @@ def require_admin(current_user: AuthUser = Security(get_current_user)) -> AuthUs
             detail="Administrative privileges required for this action."
         )
     return current_user
-
