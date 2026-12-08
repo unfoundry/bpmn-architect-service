@@ -55,6 +55,7 @@ def isolated_env(tmp_path, monkeypatch):
 
     monkeypatch.setattr(config, "AUTH_METHOD", "iis-header")
     monkeypatch.setattr(config, "IIS_HEADER_NAME", "X-Forwarded-User")
+    monkeypatch.setattr(config, "STRIP_USERNAME_DOMAIN", False)
     monkeypatch.setattr(config, "IIS_ADMIN_USERS", ["nhs\\admin1", "admin1"])
 
     monkeypatch.setattr(config, "ALLOW_PRIVATE_DIAGRAMS", True)
@@ -340,3 +341,11 @@ def test_service_root_path_prefix_exclusivity(isolated_env):
         assert pclient.get("/bpmn/health").status_code == 200
         assert pclient.get("/bpmn/admin", headers={"X-Forwarded-User": "NHS\\admin1"}).status_code == 200
         assert pclient.get("/bpmn/api/identity", headers={"X-Forwarded-User": "NHS\\alice"}).status_code == 200
+
+
+def test_strip_username_domain_flag(isolated_env, monkeypatch):
+    client, _ = isolated_env
+    monkeypatch.setattr(config, "STRIP_USERNAME_DOMAIN", True)
+    res = client.get("/api/identity", headers={"X-Forwarded-User": "CHRISTIE\\elvis.tony"})
+    assert res.status_code == 200
+    assert res.json()["username"] == "elvis.tony"

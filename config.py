@@ -119,6 +119,7 @@ ALLOW_MASTER_KEY_FALLBACK: bool = _env_bool("ALLOW_MASTER_KEY_FALLBACK", False)
 
 # IIS / Reverse Proxy Header
 IIS_HEADER_NAME: str = os.getenv("IIS_HEADER_NAME", "X-Forwarded-User").strip()
+STRIP_USERNAME_DOMAIN: bool = _env_bool("STRIP_USERNAME_DOMAIN", True)
 _iis_admins_raw = os.getenv("IIS_ADMIN_USERS", "admin,CORP\\admin")
 # Normalized list of admin usernames (case-insensitive comparison handled in auth.py)
 IIS_ADMIN_USERS: List[str] = [u.strip().lower() for u in _iis_admins_raw.split(",") if u.strip()]

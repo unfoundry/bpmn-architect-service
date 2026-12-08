@@ -180,7 +180,8 @@ def _resolve_windows_token_handle(hex_handle: str) -> Optional[str]:
 def extract_iis_username(request: Request) -> Optional[str]:
     """
     Extracts the Windows username from `IIS_HEADER_NAME`, automatically resolving
-    `X-IIS-WindowsAuthToken` hex handles when running on Windows Server.
+    `X-IIS-WindowsAuthToken` hex handles when running on Windows Server, and
+    optionally stripping organisation/domain prefixes (e.g. CHRISTIE\\user -> user).
     """
     raw = request.headers.get(config.IIS_HEADER_NAME)
     if not raw or not raw.strip():
@@ -189,14 +190,20 @@ def extract_iis_username(request: Request) -> Optional[str]:
     if config.IIS_HEADER_NAME.lower() == "x-iis-windowsauthtoken":
         resolved = _resolve_windows_token_handle(val)
         if resolved:
-            return resolved
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail=(
-                f"Header 'X-IIS-WindowsAuthToken' contains a Windows token handle ('{val}'), not a username. "
-                "Forward '{LOGON_USER}' via 'X-Forwarded-User' in IIS URL Rewrite, or run on Windows Server with HttpPlatformHandler."
-            ),
-        )
+            val = resolved
+        else:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail=(
+                    f"Header 'X-IIS-WindowsAuthToken' contains a Windows token handle ('{val}'), not a username. "
+                    "Forward '{LOGON_USER}' via 'X-Forwarded-User' in IIS URL Rewrite, or run on Windows Server with HttpPlatformHandler."
+                ),
+            )
+    if config.STRIP_USERNAME_DOMAIN:
+        if "\\" in val:
+            val = val.split("\\")[-1].strip()
+        if "@" in val:
+            val = val.split("@", 1)[0].strip()
     return val
 
 
