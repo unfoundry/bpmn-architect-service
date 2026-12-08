@@ -114,6 +114,7 @@ AUTH_METHOD: str = os.getenv("AUTH_METHOD", "master-key").lower().strip()
 
 # Master Key
 MASTER_KEY: str = os.getenv("MASTER_KEY", "dev-master-key-12345").strip()
+ALLOW_MASTER_KEY_FALLBACK: bool = _env_bool("ALLOW_MASTER_KEY_FALLBACK", False)
 
 # IIS / Reverse Proxy Header
 IIS_HEADER_NAME: str = os.getenv("IIS_HEADER_NAME", "X-Forwarded-User").strip()

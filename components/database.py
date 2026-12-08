@@ -97,6 +97,8 @@ class DiagramRecord(Base):
     is_final: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     finalized_by: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
     finalized_at: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    latest_version: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    versions_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
     is_deleted: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False, index=True)
     has_svg: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     diagram_type: Mapped[str] = mapped_column(String(16), default="bpmn", nullable=False)
@@ -116,6 +118,8 @@ class DiagramRecord(Base):
             "is_final": self.is_final,
             "finalized_by": self.finalized_by,
             "finalized_at": self.finalized_at,
+            "latest_version": self.latest_version,
+            "versions": json.loads(self.versions_json or "[]"),
             "is_deleted": self.is_deleted,
             "has_svg": self.has_svg,
             "diagram_type": self.diagram_type,
@@ -193,16 +197,20 @@ class DatabaseManager:
         """Creates system tables when BUILD_SYS_TABLES is enabled and ensures schema columns."""
         if config.BUILD_SYS_TABLES:
             Base.metadata.create_all(bind=self.engine)
-            # Lightweight migration for existing databases missing `folder_path`
+            # Lightweight migration for existing databases missing newer columns
             try:
                 insp = inspect(self.engine)
                 if "diagrams" in insp.get_table_names():
                     cols = {c["name"] for c in insp.get_columns("diagrams")}
-                    if "folder_path" not in cols:
-                        with self.engine.begin() as conn:
+                    with self.engine.begin() as conn:
+                        if "folder_path" not in cols:
                             conn.execute(text("ALTER TABLE diagrams ADD COLUMN folder_path VARCHAR(500) NOT NULL DEFAULT '/'"))
+                        if "latest_version" not in cols:
+                            conn.execute(text("ALTER TABLE diagrams ADD COLUMN latest_version VARCHAR(32)"))
+                        if "versions_json" not in cols:
+                            conn.execute(text("ALTER TABLE diagrams ADD COLUMN versions_json TEXT NOT NULL DEFAULT '[]'"))
             except Exception as exc:
-                print(f"[DB Migration Warning] Could not verify folder_path column: {exc}")
+                print(f"[DB Migration Warning] Could not verify schema columns: {exc}")
 
     def sync_from_disk(self, storage_path: Path) -> int:
         """
@@ -214,17 +222,22 @@ class DatabaseManager:
 
         synced = 0
         with self.session_factory() as session:
-            for meta_file in storage_path.glob("*.json"):
+            for item in storage_path.iterdir():
+                if not item.is_dir():
+                    continue
+                meta_file = item / "metadata.json"
+                if not meta_file.exists():
+                    continue
                 try:
                     with open(meta_file, "r", encoding="utf-8") as f:
                         meta = json.load(f)
-                    diagram_id = meta.get("id") or meta_file.stem
-                    has_svg = (storage_path / f"{diagram_id}.svg").exists()
+                    diagram_id = meta.get("id") or item.name
+                    has_svg = (item / "diagram.svg").exists()
                     meta["has_svg"] = has_svg
                     self._upsert_diagram_in_session(session, meta)
                     synced += 1
                 except Exception as exc:
-                    print(f"[DB Sync Warning] Skipped {meta_file.name}: {exc}")
+                    print(f"[DB Sync Warning] Skipped {item.name}: {exc}")
             session.commit()
         return synced
 
@@ -245,6 +258,8 @@ class DatabaseManager:
                 is_final=bool(meta.get("is_final", False)),
                 finalized_by=meta.get("finalized_by"),
                 finalized_at=meta.get("finalized_at"),
+                latest_version=meta.get("latest_version"),
+                versions_json=json.dumps(meta.get("versions") or []),
                 is_deleted=bool(meta.get("is_deleted", False)),
                 has_svg=bool(meta.get("has_svg", False)),
                 diagram_type=meta.get("diagram_type") or "bpmn",
@@ -271,6 +286,10 @@ class DatabaseManager:
                 record.finalized_by = meta["finalized_by"]
             if "finalized_at" in meta:
                 record.finalized_at = meta["finalized_at"]
+            if "latest_version" in meta:
+                record.latest_version = meta["latest_version"]
+            if "versions" in meta and isinstance(meta["versions"], list):
+                record.versions_json = json.dumps(meta["versions"])
             if "is_deleted" in meta:
                 record.is_deleted = bool(meta["is_deleted"])
             if "has_svg" in meta:
@@ -436,7 +455,7 @@ class DatabaseManager:
                 updated_count += 1
 
                 # Keep disk metadata JSON in sync
-                meta_file = storage_path / f"{rec.id}.json"
+                meta_file = storage_path / rec.id / "metadata.json"
                 if meta_file.exists():
                     try:
                         with open(meta_file, "r", encoding="utf-8") as f:

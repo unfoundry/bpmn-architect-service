@@ -275,6 +275,22 @@ async def get_current_user(
     """
     method = config.AUTH_METHOD
 
+    # Optional emergency/automation Master Key fallback when enabled
+    if method != "master-key" and config.ALLOW_MASTER_KEY_FALLBACK:
+        provided_key = request.headers.get("X-Master-Key")
+        if not provided_key:
+            auth_header = request.headers.get("Authorization", "")
+            if auth_header.startswith("Bearer "):
+                provided_key = auth_header[7:].strip()
+        if provided_key and secrets.compare_digest(provided_key, config.MASTER_KEY):
+            acting_user = request.headers.get("X-Username") or "master-admin"
+            return AuthUser(
+                username=acting_user.strip(),
+                role="admin",
+                auth_method="master-key",
+                display_name=acting_user.strip(),
+            )
+
     # --------------------------------------------------------------------------
     # 1. OPEN / DEV MODE
     # --------------------------------------------------------------------------

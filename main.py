@@ -34,13 +34,14 @@ from components.models import (
     DiagramSummary,
     FolderSummary,
     RenameFolderRequest,
+    PublishVersionRequest,
     LockActionRequest,
     LockStatusResponse,
 )
 from components.auth import get_current_user, require_admin, resolve_iis_ldap_user
 from components.database import db
 from components.security import validate_bpmn_xml, validate_and_sanitize_svg
-from components.storage import storage, sanitize_diagram_id
+from components.storage import storage, sanitize_diagram_id, parse_diagram_ref
 from components.lock_manager import lock_manager
 
 # Service Startup Timestamp for live uptime tracking
@@ -376,7 +377,7 @@ async def admin_portal(request: Request):
         if d["is_locked"]:
             lock_count += 1
 
-    # Gather physical storage file activity grouped by Diagram ID
+    # Gather physical storage folder activity grouped by Diagram ID
     storage_groups_map = {}
     cutoff_timestamp = 0
     if config.STORAGE_AUDIT_MAX_DAYS > 0:
@@ -384,60 +385,48 @@ async def admin_portal(request: Request):
 
     total_storage_files_count = 0
     if config.STORAGE_PATH.exists():
-        all_files = [p for p in config.STORAGE_PATH.glob("*") if p.is_file()]
-        total_storage_files_count = len(all_files)
-        if cutoff_timestamp > 0:
-            all_files = [p for p in all_files if p.stat().st_mtime >= cutoff_timestamp]
+        diagram_dirs = [d for d in config.STORAGE_PATH.iterdir() if d.is_dir()]
+        for d_dir in diagram_dirs:
+            files_in_dir = [p for p in d_dir.rglob("*") if p.is_file()]
+            total_storage_files_count += len(files_in_dir)
+            if not files_in_dir:
+                continue
+            latest_m = max(p.stat().st_mtime for p in files_in_dir)
+            if cutoff_timestamp > 0 and latest_m < cutoff_timestamp:
+                continue
 
-        # Sort files by newest timestamp descending
-        all_files.sort(key=lambda x: x.stat().st_mtime, reverse=True)
-        audit_files = all_files[:config.STORAGE_AUDIT_LIMIT]
+            grp = {
+                "id": d_dir.name,
+                "has_bpmn": False,
+                "bpmn_size_kb": None,
+                "has_svg": False,
+                "svg_size_kb": None,
+                "has_json": False,
+                "json_size_kb": None,
+                "other_files": [],
+                "total_size_kb": 0.0,
+                "latest_mtime": latest_m,
+                "latest_mtime_iso": datetime.fromtimestamp(latest_m, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+                "file_count": len(files_in_dir),
+            }
+            for p in files_in_dir:
+                size_kb = round(p.stat().st_size / 1024, 1)
+                grp["total_size_kb"] = round(grp["total_size_kb"] + size_kb, 1)
+                if p.parent == d_dir and p.name == "diagram.bpmn":
+                    grp["has_bpmn"] = True
+                    grp["bpmn_size_kb"] = size_kb
+                elif p.parent == d_dir and p.name == "diagram.svg":
+                    grp["has_svg"] = True
+                    grp["svg_size_kb"] = size_kb
+                elif p.parent == d_dir and p.name == "metadata.json":
+                    grp["has_json"] = True
+                    grp["json_size_kb"] = size_kb
+                else:
+                    rel_name = str(p.relative_to(d_dir))
+                    grp["other_files"].append(f"{rel_name} ({size_kb} KB)")
+            storage_groups_map[d_dir.name] = grp
 
-        for p in audit_files:
-            # Group stem by primary diagram ID
-            stem = p.name.split(".")[0]
-            ext = p.suffix.lower()
-            st = p.stat()
-            size_kb = round(st.st_size / 1024, 1)
-            mtime = st.st_mtime
-            mtime_iso = datetime.fromtimestamp(mtime, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-
-            if stem not in storage_groups_map:
-                storage_groups_map[stem] = {
-                    "id": stem,
-                    "has_bpmn": False,
-                    "bpmn_size_kb": None,
-                    "has_svg": False,
-                    "svg_size_kb": None,
-                    "has_json": False,
-                    "json_size_kb": None,
-                    "other_files": [],
-                    "total_size_kb": 0.0,
-                    "latest_mtime": mtime,
-                    "latest_mtime_iso": mtime_iso,
-                    "file_count": 0,
-                }
-
-            grp = storage_groups_map[stem]
-            grp["file_count"] += 1
-            grp["total_size_kb"] = round(grp["total_size_kb"] + size_kb, 1)
-            if mtime > grp["latest_mtime"]:
-                grp["latest_mtime"] = mtime
-                grp["latest_mtime_iso"] = mtime_iso
-
-            if ext == ".bpmn":
-                grp["has_bpmn"] = True
-                grp["bpmn_size_kb"] = size_kb
-            elif ext == ".svg":
-                grp["has_svg"] = True
-                grp["svg_size_kb"] = size_kb
-            elif ext == ".json":
-                grp["has_json"] = True
-                grp["json_size_kb"] = size_kb
-            else:
-                grp["other_files"].append(f"{p.name} ({size_kb} KB)")
-
-    storage_groups = sorted(storage_groups_map.values(), key=lambda g: g["latest_mtime"], reverse=True)
+    storage_groups = sorted(storage_groups_map.values(), key=lambda g: g["latest_mtime"], reverse=True)[:config.STORAGE_AUDIT_LIMIT]
     audit_logs = db.query_audit_logs(limit=250)
 
     return templates.TemplateResponse(
@@ -578,6 +567,8 @@ async def list_diagrams(
                 is_final=bool(r.get("is_final", False)),
                 finalized_by=r.get("finalized_by"),
                 finalized_at=r.get("finalized_at"),
+                latest_version=r.get("latest_version"),
+                versions=r.get("versions") or [],
                 diagram_type=r.get("diagram_type", "bpmn"),
                 created_at=r.get("created_at", ""),
                 updated_at=r.get("updated_at", ""),
@@ -646,6 +637,8 @@ def create_diagram(
         is_final=meta["is_final"],
         finalized_by=meta["finalized_by"],
         finalized_at=meta["finalized_at"],
+        latest_version=meta.get("latest_version"),
+        versions=meta.get("versions") or [],
         diagram_type=meta["diagram_type"],
         created_at=meta["created_at"],
         updated_at=meta["updated_at"],
@@ -662,10 +655,10 @@ async def get_diagram_metadata(
     current_user: AuthUser = Depends(get_current_user)
 ):
     """
-    Retrieves metadata for a specific diagram along with its current lock state.
+    Retrieves metadata for a diagram (supports `id` or `id@version` / `id@latest`).
     """
     try:
-        clean_id = sanitize_diagram_id(diagram_id)
+        clean_id, version = parse_diagram_ref(diagram_id)
     except ValueError as val_err:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(val_err))
 
@@ -675,8 +668,17 @@ async def get_diagram_metadata(
 
     _assert_can_view(meta, current_user)
 
+    resolved_version = version
+    if resolved_version == "latest":
+        resolved_version = meta.get("latest_version")
+
+    if resolved_version:
+        versions = meta.get("versions") or []
+        if not any(v.get("version") == resolved_version for v in versions):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Version '{resolved_version}' not found.")
+
     lock_status = await lock_manager.get_status(clean_id)
-    svg_exists = storage.read_svg(clean_id) is not None
+    svg_exists = storage.read_svg(clean_id, version=resolved_version) is not None
 
     return DiagramSummary(
         id=meta["id"],
@@ -690,6 +692,9 @@ async def get_diagram_metadata(
         is_final=bool(meta.get("is_final", False)),
         finalized_by=meta.get("finalized_by"),
         finalized_at=meta.get("finalized_at"),
+        latest_version=meta.get("latest_version"),
+        active_version=resolved_version,
+        versions=meta.get("versions") or [],
         diagram_type=meta.get("diagram_type", "bpmn"),
         created_at=meta.get("created_at", ""),
         updated_at=meta.get("updated_at", ""),
@@ -703,15 +708,18 @@ async def get_diagram_metadata(
 @app.get("/api/diagram/{diagram_id}/xml", tags=["Diagram Content"])
 def get_diagram_xml(diagram_id: str):
     """
-    Returns the raw BPMN 2.0 XML for a diagram.
-    Open for read access to support intranet embedding and static viewer consumption.
+    Returns raw BPMN 2.0 XML for a diagram (supports `id`, `id@1.2`, or `id@latest`).
     """
     try:
-        clean_id = sanitize_diagram_id(diagram_id)
+        clean_id, version = parse_diagram_ref(diagram_id)
     except ValueError as val_err:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(val_err))
 
-    xml_content = storage.read_bpmn(clean_id)
+    if version == "latest":
+        meta = storage.get_metadata(clean_id)
+        version = meta.get("latest_version") if meta else None
+
+    xml_content = storage.read_bpmn(clean_id, version=version)
     if not xml_content:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="BPMN diagram XML not found on disk.")
 
@@ -725,17 +733,24 @@ def get_diagram_xml(diagram_id: str):
 @app.get("/api/diagram/{diagram_id}/svg", tags=["Diagram Content"])
 def get_diagram_svg(diagram_id: str):
     """
-    Kroki-like endpoint: Returns the pre-rendered, sanitized SVG image for a diagram.
-    Can be used directly inside HTML <img> tags, Markdown documents, or wikis.
+    Kroki-like endpoint: Returns the pre-rendered, sanitized SVG image for a diagram
+    (supports `id`, `id@1.2`, or `id@latest`).
     """
     if not config.ENABLE_SVG_ENDPOINT:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="SVG endpoint is disabled.")
     try:
-        clean_id = sanitize_diagram_id(diagram_id)
+        clean_id, version = parse_diagram_ref(diagram_id)
     except ValueError as val_err:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(val_err))
 
-    svg_content = storage.read_svg(clean_id)
+    if version == "latest":
+        meta = storage.get_metadata(clean_id)
+        version = meta.get("latest_version") if meta else None
+
+    svg_content = storage.read_svg(clean_id, version=version)
+    if not svg_content and version:
+        # Fallback to draft SVG if version didn't capture an SVG
+        svg_content = storage.read_svg(clean_id)
     if not svg_content:
         # Fallback friendly placeholder SVG if not yet exported
         fallback_svg = (
@@ -918,6 +933,55 @@ def update_diagram_metadata(
     )
 
     return {"status": "success", "metadata": result}
+
+
+@app.post("/api/diagram/{diagram_id}/publish", tags=["Diagram Operations"])
+def publish_diagram_version(
+    diagram_id: str,
+    payload: PublishVersionRequest,
+    request: Request,
+    current_user: AuthUser = Depends(get_current_user),
+):
+    """
+    Freezes the current active draft into an immutable published version snapshot
+    (accessible via `{id}@{version}`). Restricted to the diagram author or admins.
+    """
+    try:
+        clean_id = sanitize_diagram_id(diagram_id)
+    except ValueError as val_err:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(val_err))
+
+    meta = storage.get_metadata(clean_id)
+    if not meta or meta.get("is_deleted", False):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Diagram not found or deleted.")
+
+    if not current_user.is_admin and meta.get("author") != current_user.username:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only the diagram author or an administrator may publish a version.",
+        )
+
+    try:
+        updated_meta = storage.publish_version(
+            diagram_id=clean_id,
+            version=payload.version,
+            publisher=current_user.username,
+            notes=payload.notes or "",
+        )
+    except ValueError as ve:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ve))
+    except FileNotFoundError as fe:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(fe))
+
+    db.log_audit(
+        actor=current_user.username,
+        action="PUBLISH_VERSION",
+        diagram_id=clean_id,
+        details=f"version={updated_meta.get('latest_version')}",
+        client_ip=_client_ip(request),
+    )
+
+    return {"status": "published", "version": updated_meta.get("latest_version"), "metadata": updated_meta}
 
 
 @app.post("/api/diagram/{diagram_id}/delete", tags=["Diagram Operations"])

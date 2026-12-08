@@ -279,3 +279,46 @@ def test_hidden_bang_folders(isolated_env):
 
     hidden_nested = client.get("/api/diagrams?folder=/Clinical/!internal", headers=bob).json()
     assert [d["friendly_name"] for d in hidden_nested] == ["Nested Hidden"]
+
+
+def test_diagram_versioning_and_master_key_fallback(isolated_env, monkeypatch):
+    client, storage_dir = isolated_env
+    alice = {"X-Forwarded-User": "NHS\\alice"}
+    bob = {"X-Forwarded-User": "NHS\\bob"}
+
+    created = client.post("/api/diagram/new", json={"friendly_name": "Versioned SOP"}, headers=alice).json()
+    did = created["id"]
+
+    # Verify per-ID folder layout on disk
+    assert (storage_dir / did / "diagram.bpmn").exists()
+    assert (storage_dir / did / "metadata.json").exists()
+
+    # Non-author cannot publish a version
+    assert client.post(f"/api/diagram/{did}/publish", json={"version": "1.0"}, headers=bob).status_code == 403
+
+    # Author publishes v1.0
+    pub = client.post(f"/api/diagram/{did}/publish", json={"version": "1.0", "notes": "Initial clinical release"}, headers=alice)
+    assert pub.status_code == 200
+    assert pub.json()["version"] == "1.0"
+    assert (storage_dir / did / "versions" / "1.0.bpmn").exists()
+
+    # Retrieve frozen @1.0 and @latest metadata + XML
+    snap = client.get(f"/api/diagram/{did}@1.0", headers=bob)
+    assert snap.status_code == 200
+    assert snap.json()["active_version"] == "1.0"
+    assert snap.json()["latest_version"] == "1.0"
+    assert len(snap.json()["versions"]) == 1
+
+    xml_v1 = client.get(f"/api/diagram/{did}@1.0/xml")
+    assert xml_v1.status_code == 200
+    assert "StartEvent_1" in xml_v1.text
+
+    # ALLOW_MASTER_KEY_FALLBACK=false rejects master key in iis-header/iis-ldap mode
+    monkeypatch.setattr(config, "MASTER_KEY", "secret-fallback")
+    monkeypatch.setattr(config, "ALLOW_MASTER_KEY_FALLBACK", False)
+    assert client.get("/api/identity", headers={"X-Master-Key": "secret-fallback"}).status_code == 401
+
+    monkeypatch.setattr(config, "ALLOW_MASTER_KEY_FALLBACK", True)
+    ok = client.get("/api/identity", headers={"X-Master-Key": "secret-fallback"})
+    assert ok.status_code == 200
+    assert ok.json()["is_admin"] is True

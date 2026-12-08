@@ -91,6 +91,20 @@ class SaveDiagramPayload(BaseModel):
     is_final: Optional[bool] = Field(None, description="Whether diagram is marked as Final")
 
 
+class VersionEntry(BaseModel):
+    """Immutable published snapshot metadata."""
+    version: str
+    published_by: str
+    published_at: str
+    notes: str = ""
+
+
+class PublishVersionRequest(BaseModel):
+    """Payload to freeze the current draft as a published version."""
+    version: str = Field(..., min_length=1, max_length=32, description="Version tag e.g. '1.0', '1.2'")
+    notes: Optional[str] = Field("", max_length=500)
+
+
 class DiagramSummary(BaseModel):
     """
     Summary view of a diagram returned in library listings and metadata lookups.
@@ -106,6 +120,9 @@ class DiagramSummary(BaseModel):
     is_final: bool = False
     finalized_by: Optional[str] = None
     finalized_at: Optional[str] = None
+    latest_version: Optional[str] = None
+    active_version: Optional[str] = None
+    versions: List[VersionEntry] = Field(default_factory=list)
     diagram_type: str = "bpmn"
     created_at: str
     updated_at: str
