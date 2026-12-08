@@ -115,17 +115,47 @@ def _resolve_windows_token_handle(hex_handle: str) -> Optional[str]:
         advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
+        # Explicitly declare argtypes/restype so 64-bit pointers & handles are never truncated
+        advapi32.GetTokenInformation.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        advapi32.GetTokenInformation.restype = wintypes.BOOL
+
+        advapi32.LookupAccountSidW.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.LPVOID,
+            wintypes.LPWSTR,
+            ctypes.POINTER(wintypes.DWORD),
+            wintypes.LPWSTR,
+            ctypes.POINTER(wintypes.DWORD),
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        advapi32.LookupAccountSidW.restype = wintypes.BOOL
+
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
         TokenUser = 1
         needed = wintypes.DWORD(0)
         advapi32.GetTokenInformation(handle, TokenUser, None, 0, ctypes.byref(needed))
         if not needed.value:
+            err = ctypes.get_last_error()
+            print(f"[Auth Windows Token Error] GetTokenInformation size query failed (winerror={err})")
+            kernel32.CloseHandle(handle)
             return None
 
         buf = (ctypes.c_byte * needed.value)()
         if not advapi32.GetTokenInformation(handle, TokenUser, buf, needed, ctypes.byref(needed)):
+            err = ctypes.get_last_error()
+            print(f"[Auth Windows Token Error] GetTokenInformation failed (winerror={err})")
+            kernel32.CloseHandle(handle)
             return None
 
-        sid_ptr = ctypes.cast(buf, ctypes.POINTER(ctypes.c_void_p))[0]
+        sid_ptr = ctypes.cast(buf, ctypes.POINTER(wintypes.LPVOID))[0]
         name_len = wintypes.DWORD(256)
         dom_len = wintypes.DWORD(256)
         name_buf = ctypes.create_unicode_buffer(256)
@@ -135,6 +165,9 @@ def _resolve_windows_token_handle(hex_handle: str) -> Optional[str]:
         ok = advapi32.LookupAccountSidW(
             None, sid_ptr, name_buf, ctypes.byref(name_len), dom_buf, ctypes.byref(dom_len), ctypes.byref(sid_use)
         )
+        if not ok:
+            err = ctypes.get_last_error()
+            print(f"[Auth Windows Token Error] LookupAccountSidW failed (winerror={err})")
         kernel32.CloseHandle(handle)
         if not ok:
             return None
