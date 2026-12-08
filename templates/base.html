@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>{% block title %}BPMN Architect Service{% endblock %}</title>
-  <link rel="icon" href="/static/img/bpmn-architect-logo.svg" type="image/svg+xml">
+  <link rel="icon" href="{{ root_path }}/static/img/bpmn-architect-logo.svg" type="image/svg+xml">
 
   <!-- Bootswatch Lumen Theme with CDN Fallback -->
   <link rel="stylesheet" id="bootswatch-theme-css" href="/app/assets/vendor/bootswatch/lumen/bootstrap.min.css" onerror="this.onerror=null;this.href='https://cdn.jsdelivr.net/npm/bootswatch@5.3.3/dist/lumen/bootstrap.min.css';">
@@ -88,8 +88,8 @@
   <!-- Top Navigation Bar -->
   <nav class="navbar navbar-expand-lg navbar-service sticky-top px-3">
     <div class="container-fluid">
-      <a href="/" class="ribbon-brand text-decoration-none">
-        <img src="/static/img/bpmn-architect.svg" alt="BPMN Architect" height="32" class="d-inline-block">
+      <a href="{{ root_path }}/" class="ribbon-brand text-decoration-none">
+        <img src="{{ root_path }}/static/img/bpmn-architect.svg" alt="BPMN Architect" height="32" class="d-inline-block">
         <span class="badge bg-light text-muted border fw-normal ms-1" style="font-size:0.75rem;">Microservice</span>
       </a>
 
@@ -100,17 +100,17 @@
       <div class="collapse navbar-collapse" id="serviceNavbar">
         <ul class="navbar-nav me-auto mb-2 mb-lg-0 ms-lg-3">
           <li class="nav-item">
-            <a class="nav-link" href="/">
+            <a class="nav-link" href="{{ root_path }}/">
               <i class="bi bi-activity me-1"></i>Status
             </a>
           </li>
           <li class="nav-item">
-            <a class="nav-link fw-semibold" href="/admin">
+            <a class="nav-link fw-semibold" href="{{ root_path }}/admin">
               <i class="bi bi-shield-lock me-1"></i>Admin
             </a>
           </li>
           <li class="nav-item">
-            <a class="nav-link" href="/docs" target="_blank">
+            <a class="nav-link" href="{{ root_path }}/docs" target="_blank">
               <i class="bi bi-journal-code me-1"></i>Swagger API
             </a>
           </li>
@@ -118,7 +118,7 @@
         </ul>
 
         <div class="d-flex align-items-center gap-2">
-          <a href="/admin" class="btn btn-sm btn-primary"><i class="bi bi-box-arrow-in-right me-1"></i>Admin Login</a>
+          <a href="{{ root_path }}/admin" class="btn btn-sm btn-primary"><i class="bi bi-box-arrow-in-right me-1"></i>Admin Login</a>
         </div>
       </div>
     </div>

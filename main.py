@@ -18,7 +18,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from datetime import datetime, timezone
 from typing import List, Optional
-from fastapi import FastAPI, Depends, HTTPException, Request, Response, status
+from fastapi import APIRouter, FastAPI, Depends, HTTPException, Request, Response, status
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.templating import Jinja2Templates
@@ -83,36 +83,48 @@ async def lifespan(_app: FastAPI):
             pass
 
 
-# Initialize FastAPI application
-app = FastAPI(
-    title="BPMN Architect Service",
-    description="Headless API service for collaborative BPMN diagramming and static rendering",
-    version="2.0.0",
-    lifespan=lifespan,
-)
-
-# Static directory mount for service logos, favicons, and assets
+# Router holding all service endpoints; mounted under SERVICE_ROOT_PATH
+router = APIRouter()
 STATIC_DIR = Path(__file__).resolve().parent / "static"
-if STATIC_DIR.exists():
-    app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
-# ------------------------------------------------------------------------------
-# 1. CORS CONFIGURATION (Enables Decoupled Static UI)
-# ------------------------------------------------------------------------------
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=config.CORS_ORIGINS,
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+
+def build_app(root_prefix: str = config.SERVICE_ROOT_PATH) -> FastAPI:
+    """
+    Constructs the FastAPI application mounted strictly under `root_prefix`
+    (driven by SERVICE_ROOT_PATH in .env).
+    """
+    norm = root_prefix.strip().strip("/")
+    prefix = f"/{norm}" if norm else ""
+
+    application = FastAPI(
+        title="BPMN Architect Service",
+        description="Headless API service for collaborative BPMN diagramming and static rendering",
+        version="2.0.0",
+        docs_url=f"{prefix}/docs",
+        redoc_url=f"{prefix}/redoc",
+        openapi_url=f"{prefix}/openapi.json",
+        lifespan=lifespan,
+    )
+    application.state.root_prefix = prefix
+
+    if STATIC_DIR.exists():
+        application.mount(f"{prefix}/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+    application.add_middleware(
+        CORSMiddleware,
+        allow_origins=config.CORS_ORIGINS,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+    return application
 
 
 # ------------------------------------------------------------------------------
 # 2. STATUS BOARD & HEALTH DISCOVERY
 # ------------------------------------------------------------------------------
 
-@app.get("/", response_class=HTMLResponse, tags=["System"])
+@router.get("/", response_class=HTMLResponse, tags=["System"])
 async def service_status_board(request: Request):
     """
     Renders the live operational status board for the BPMN Architect Service.
@@ -164,12 +176,13 @@ async def service_status_board(request: Request):
             "max_payload_mb": config.MAX_PAYLOAD_SIZE_MB,
             "auth_method": config.AUTH_METHOD,
             "ui_base_url": config.UI_BASE_URL,
+            "root_path": getattr(request.app.state, "root_prefix", config.SERVICE_ROOT_PATH),
             "recent_diagrams": all_diagrams[:10],
         }
     )
 
 
-@app.get("/health", tags=["System"])
+@router.get("/health", tags=["System"])
 def health_check():
     """
     Returns service health status, runtime configuration, and active auth method.
@@ -235,7 +248,7 @@ def _assert_can_edit(meta: dict, user: AuthUser, allow_unfinalize: bool = False)
             )
 
 
-@app.get("/api/identity", response_model=IdentityResponse, tags=["System"])
+@router.get("/api/identity", response_model=IdentityResponse, tags=["System"])
 async def get_identity(current_user: AuthUser = Depends(get_current_user)):
     """
     Resolves the authenticated user's profile, AD groups, role, and active
@@ -257,7 +270,7 @@ async def get_identity(current_user: AuthUser = Depends(get_current_user)):
 # 2B. ADMINISTRATIVE PORTAL & AUTHENTICATION
 # ------------------------------------------------------------------------------
 
-@app.get("/admin", response_class=HTMLResponse, tags=["Admin"])
+@router.get("/admin", response_class=HTMLResponse, tags=["Admin"])
 async def admin_portal(request: Request):
     """
     Renders the Administrative Management Console.
@@ -350,6 +363,7 @@ async def admin_portal(request: Request):
                 "deleted_count": 0,
                 "lock_count": 0,
                 "ui_base_url": config.UI_BASE_URL,
+                "root_path": getattr(request.app.state, "root_prefix", config.SERVICE_ROOT_PATH),
                 "storage_path": str(config.STORAGE_PATH),
                 "audit_logs": [],
                 "audit_retention": config.AUDIT_LOGS_RETENTION,
@@ -448,12 +462,13 @@ async def admin_portal(request: Request):
             "deleted_count": deleted_count,
             "lock_count": lock_count,
             "ui_base_url": config.UI_BASE_URL,
+            "root_path": getattr(request.app.state, "root_prefix", config.SERVICE_ROOT_PATH),
             "storage_path": str(config.STORAGE_PATH),
         }
     )
 
 
-@app.post("/api/admin/login", tags=["Admin"])
+@router.post("/api/admin/login", tags=["Admin"])
 async def admin_login(payload: dict, response: Response):
     """
     Authenticates administrative session and sets browser cookie.
@@ -474,7 +489,7 @@ async def admin_login(payload: dict, response: Response):
     return {"status": "success", "username": "dev-user"}
 
 
-@app.post("/api/admin/logout", tags=["Admin"])
+@router.post("/api/admin/logout", tags=["Admin"])
 async def admin_logout(response: Response):
     """
     Clears administrative session cookie.
@@ -487,7 +502,7 @@ async def admin_logout(response: Response):
 # 3. DIAGRAM LIBRARY & RETRIEVAL
 # ------------------------------------------------------------------------------
 
-@app.get("/api/folders", response_model=List[FolderSummary], tags=["Diagrams"])
+@router.get("/api/folders", response_model=List[FolderSummary], tags=["Diagrams"])
 async def list_folders(
     include_deleted: bool = False,
     current_user: AuthUser = Depends(get_current_user),
@@ -504,7 +519,7 @@ async def list_folders(
     return [FolderSummary(**r) for r in rows]
 
 
-@app.post("/api/folders/rename", tags=["Admin"])
+@router.post("/api/folders/rename", tags=["Admin"])
 async def rename_folder(
     payload: RenameFolderRequest,
     request: Request,
@@ -523,7 +538,7 @@ async def rename_folder(
     return {"status": "success", "updated_count": updated}
 
 
-@app.get("/api/diagrams", response_model=List[DiagramSummary], tags=["Diagrams"])
+@router.get("/api/diagrams", response_model=List[DiagramSummary], tags=["Diagrams"])
 async def list_diagrams(
     include_deleted: bool = False,
     q: Optional[str] = None,
@@ -582,7 +597,7 @@ async def list_diagrams(
     return summaries
 
 
-@app.post("/api/diagram/new", response_model=DiagramSummary, tags=["Diagrams"])
+@router.post("/api/diagram/new", response_model=DiagramSummary, tags=["Diagrams"])
 def create_diagram(
     payload: CreateDiagramRequest,
     request: Request,
@@ -649,7 +664,7 @@ def create_diagram(
     )
 
 
-@app.get("/api/diagram/{diagram_id}", response_model=DiagramSummary, tags=["Diagrams"])
+@router.get("/api/diagram/{diagram_id}", response_model=DiagramSummary, tags=["Diagrams"])
 async def get_diagram_metadata(
     diagram_id: str,
     current_user: AuthUser = Depends(get_current_user)
@@ -705,7 +720,7 @@ async def get_diagram_metadata(
     )
 
 
-@app.get("/api/diagram/{diagram_id}/xml", tags=["Diagram Content"])
+@router.get("/api/diagram/{diagram_id}/xml", tags=["Diagram Content"])
 def get_diagram_xml(diagram_id: str):
     """
     Returns raw BPMN 2.0 XML for a diagram (supports `id`, `id@1.2`, or `id@latest`).
@@ -730,7 +745,7 @@ def get_diagram_xml(diagram_id: str):
     )
 
 
-@app.get("/api/diagram/{diagram_id}/svg", tags=["Diagram Content"])
+@router.get("/api/diagram/{diagram_id}/svg", tags=["Diagram Content"])
 def get_diagram_svg(diagram_id: str):
     """
     Kroki-like endpoint: Returns the pre-rendered, sanitized SVG image for a diagram
@@ -774,7 +789,7 @@ def get_diagram_svg(diagram_id: str):
 # 4. DUAL-SAVE & METADATA MODIFICATIONS
 # ------------------------------------------------------------------------------
 
-@app.post("/api/diagram/{diagram_id}/save", tags=["Diagram Operations"])
+@router.post("/api/diagram/{diagram_id}/save", tags=["Diagram Operations"])
 async def save_diagram(
     diagram_id: str,
     payload: SaveDiagramPayload,
@@ -874,7 +889,7 @@ async def save_diagram(
     }
 
 
-@app.post("/api/diagram/{diagram_id}/metadata", tags=["Diagram Operations"])
+@router.post("/api/diagram/{diagram_id}/metadata", tags=["Diagram Operations"])
 def update_diagram_metadata(
     diagram_id: str,
     payload: UpdateMetadataRequest,
@@ -935,7 +950,7 @@ def update_diagram_metadata(
     return {"status": "success", "metadata": result}
 
 
-@app.post("/api/diagram/{diagram_id}/publish", tags=["Diagram Operations"])
+@router.post("/api/diagram/{diagram_id}/publish", tags=["Diagram Operations"])
 def publish_diagram_version(
     diagram_id: str,
     payload: PublishVersionRequest,
@@ -984,7 +999,7 @@ def publish_diagram_version(
     return {"status": "published", "version": updated_meta.get("latest_version"), "metadata": updated_meta}
 
 
-@app.post("/api/diagram/{diagram_id}/delete", tags=["Diagram Operations"])
+@router.post("/api/diagram/{diagram_id}/delete", tags=["Diagram Operations"])
 async def delete_diagram(
     diagram_id: str,
     request: Request,
@@ -1027,7 +1042,7 @@ async def delete_diagram(
     return {"status": "deleted", "id": clean_id}
 
 
-@app.post("/api/diagram/{diagram_id}/restore", tags=["Diagram Operations"])
+@router.post("/api/diagram/{diagram_id}/restore", tags=["Diagram Operations"])
 async def restore_diagram(
     diagram_id: str,
     request: Request,
@@ -1060,7 +1075,7 @@ async def restore_diagram(
 # 4B. ADMINISTRATIVE AUDIT LOGS & STORAGE REINDEX
 # ------------------------------------------------------------------------------
 
-@app.get("/api/admin/audit-logs", tags=["Admin"])
+@router.get("/api/admin/audit-logs", tags=["Admin"])
 async def get_audit_logs(
     limit: int = 100,
     offset: int = 0,
@@ -1073,7 +1088,7 @@ async def get_audit_logs(
     return db.query_audit_logs(limit=limit, offset=offset, action=action, diagram_id=diagram_id, actor=actor)
 
 
-@app.post("/api/admin/reindex", tags=["Admin"])
+@router.post("/api/admin/reindex", tags=["Admin"])
 async def admin_reindex_storage(
     request: Request,
     current_user: AuthUser = Depends(require_admin),
@@ -1093,7 +1108,7 @@ async def admin_reindex_storage(
 # 5. COOPERATIVE LOCK & PRESENCE COORDINATION
 # ------------------------------------------------------------------------------
 
-@app.post("/api/diagram/{diagram_id}/lock", response_model=LockStatusResponse, tags=["Lock & Presence"])
+@router.post("/api/diagram/{diagram_id}/lock", response_model=LockStatusResponse, tags=["Lock & Presence"])
 async def handle_lock_action(
     diagram_id: str,
     payload: LockActionRequest,
@@ -1140,7 +1155,7 @@ async def handle_lock_action(
     )
 
 
-@app.get("/api/diagram/{diagram_id}/lock/status", response_model=LockStatusResponse, tags=["Lock & Presence"])
+@router.get("/api/diagram/{diagram_id}/lock/status", response_model=LockStatusResponse, tags=["Lock & Presence"])
 async def get_lock_status(diagram_id: str):
     """
     Returns the current lock owner, seconds until expiry, and active viewers.
@@ -1162,7 +1177,7 @@ async def get_lock_status(diagram_id: str):
     )
 
 
-@app.post("/api/diagram/{diagram_id}/presence", tags=["Lock & Presence"])
+@router.post("/api/diagram/{diagram_id}/presence", tags=["Lock & Presence"])
 async def ping_presence(
     diagram_id: str,
     current_user: AuthUser = Depends(get_current_user)
@@ -1179,7 +1194,7 @@ async def ping_presence(
     return res
 
 
-@app.post("/api/diagram/{diagram_id}/unlock", tags=["Lock & Presence"])
+@router.post("/api/diagram/{diagram_id}/unlock", tags=["Lock & Presence"])
 async def admin_force_unlock(
     diagram_id: str,
     request: Request,
@@ -1203,20 +1218,22 @@ async def admin_force_unlock(
     return res
 
 
+# Mount all routes strictly under SERVICE_ROOT_PATH
+app = build_app(config.SERVICE_ROOT_PATH)
+app.include_router(router, prefix=app.state.root_prefix)
+
+
 # ------------------------------------------------------------------------------
 # 6. STANDALONE SERVER RUNNER
 # ------------------------------------------------------------------------------
 
 if __name__ == "__main__":
     import uvicorn
-    print(f"Starting BPMN Architect Service on {config.SERVICE_HOST}:{config.SERVICE_PORT}...")
-    kwargs = {
-        "app": "main:app",
-        "host": config.SERVICE_HOST,
-        "port": config.SERVICE_PORT,
-        "reload": True,
-    }
-    if config.SERVICE_ROOT_PATH:
-        kwargs["root_path"] = config.SERVICE_ROOT_PATH
-    uvicorn.run(**kwargs)
+    print(f"Starting BPMN Architect Service on {config.SERVICE_HOST}:{config.SERVICE_PORT} (prefix='{app.state.root_prefix or '/'}')...")
+    uvicorn.run(
+        app="main:app",
+        host=config.SERVICE_HOST,
+        port=config.SERVICE_PORT,
+        reload=True,
+    )
 

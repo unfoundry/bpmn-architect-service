@@ -70,7 +70,10 @@ def isolated_env(tmp_path, monkeypatch):
     db.reconfigure(f"sqlite:///{db_path.as_posix()}")
     db.init_tables()
 
-    with TestClient(main.app) as client:
+    test_app = main.build_app("")
+    test_app.include_router(main.router, prefix="")
+
+    with TestClient(test_app) as client:
         yield client, storage_dir
 
 
@@ -322,3 +325,18 @@ def test_diagram_versioning_and_master_key_fallback(isolated_env, monkeypatch):
     ok = client.get("/api/identity", headers={"X-Master-Key": "secret-fallback"})
     assert ok.status_code == 200
     assert ok.json()["is_admin"] is True
+
+
+def test_service_root_path_prefix_exclusivity(isolated_env):
+    prefixed_app = main.build_app("/bpmn")
+    prefixed_app.include_router(main.router, prefix="/bpmn")
+
+    with TestClient(prefixed_app) as pclient:
+        # Root paths must 404 when SERVICE_ROOT_PATH=/bpmn
+        assert pclient.get("/admin").status_code == 404
+        assert pclient.get("/health").status_code == 404
+
+        # Prefixed paths must succeed
+        assert pclient.get("/bpmn/health").status_code == 200
+        assert pclient.get("/bpmn/admin", headers={"X-Forwarded-User": "NHS\\admin1"}).status_code == 200
+        assert pclient.get("/bpmn/api/identity", headers={"X-Forwarded-User": "NHS\\alice"}).status_code == 200

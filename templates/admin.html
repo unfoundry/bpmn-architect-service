@@ -245,7 +245,7 @@
               <div class="d-flex align-items-center gap-2">
                 <code class="fw-bold text-dark">{{ d.id }}</code>
                 {% if d.has_svg %}
-                <a href="/api/diagram/{{ d.id }}/svg" target="_blank" class="text-info" title="Preview Pre-rendered SVG">
+                <a href="{{ root_path }}/api/diagram/{{ d.id }}/svg" target="_blank" class="text-info" title="Preview Pre-rendered SVG">
                   <i class="bi bi-image"></i>
                 </a>
                 {% endif %}
@@ -305,7 +305,7 @@
                 {% endif %}
 
                 <!-- Raw XML / App Viewer links -->
-                <a href="/api/diagram/{{ d.id }}/xml" target="_blank" class="btn btn-outline-secondary" title="View Raw XML">
+                <a href="{{ root_path }}/api/diagram/{{ d.id }}/xml" target="_blank" class="btn btn-outline-secondary" title="View Raw XML">
                   <i class="bi bi-file-earmark-code"></i>
                 </a>
                 <a href="{{ ui_base_url }}/view/?id={{ d.id }}" target="_blank" class="btn btn-outline-primary" title="Open in Web Viewer">
@@ -430,12 +430,12 @@
             <td class="text-end">
               <div class="btn-group btn-group-sm">
                 {% if g.has_svg %}
-                <a href="/api/diagram/{{ g.id }}/svg" target="_blank" class="btn btn-outline-info" title="View Rendered SVG">
+                <a href="{{ root_path }}/api/diagram/{{ g.id }}/svg" target="_blank" class="btn btn-outline-info" title="View Rendered SVG">
                   <i class="bi bi-image"></i>
                 </a>
                 {% endif %}
                 {% if g.has_bpmn %}
-                <a href="/api/diagram/{{ g.id }}/xml" target="_blank" class="btn btn-outline-secondary" title="View BPMN XML">
+                <a href="{{ root_path }}/api/diagram/{{ g.id }}/xml" target="_blank" class="btn btn-outline-secondary" title="View BPMN XML">
                   <i class="bi bi-file-earmark-code"></i>
                 </a>
                 {% endif %}
@@ -582,6 +582,8 @@
     }
   }
 
+  const ROOT_PATH = "{{ root_path }}";
+
   async function handleAdminLogin(event) {
     event.preventDefault();
     const btn = document.getElementById("loginSubmitBtn");
@@ -592,7 +594,7 @@
     btn.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span> Authenticating...';
 
     try {
-      const res = await fetch("/api/admin/login", {
+      const res = await fetch(`${ROOT_PATH}/api/admin/login`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ master_key: masterKey })
@@ -629,7 +631,7 @@
 
   async function handleAdminLogout() {
     try {
-      await fetch("/api/admin/logout", { method: "POST" });
+      await fetch(`${ROOT_PATH}/api/admin/logout`, { method: "POST" });
       document.cookie = "bpmn_master_key=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT;";
       window.location.reload();
     } catch (e) {
@@ -849,7 +851,7 @@
     if (!result.isConfirmed) return;
 
     try {
-      const res = await fetch(`/api/diagram/${encodeURIComponent(diagramId)}/unlock`, {
+      const res = await fetch(`${ROOT_PATH}/api/diagram/${encodeURIComponent(diagramId)}/unlock`, {
         method: "POST"
       });
 
@@ -889,7 +891,7 @@
     if (!result.isConfirmed) return;
 
     try {
-      const res = await fetch(`/api/diagram/${encodeURIComponent(diagramId)}/delete`, {
+      const res = await fetch(`${ROOT_PATH}/api/diagram/${encodeURIComponent(diagramId)}/delete`, {
         method: "POST"
       });
 
@@ -929,7 +931,7 @@
     if (!result.isConfirmed) return;
 
     try {
-      const res = await fetch(`/api/diagram/${encodeURIComponent(diagramId)}/restore`, {
+      const res = await fetch(`${ROOT_PATH}/api/diagram/${encodeURIComponent(diagramId)}/restore`, {
         method: "POST"
       });
 
@@ -957,7 +959,7 @@
 
   async function reindexSqlStorage() {
     try {
-      const res = await fetch("/api/admin/reindex", { method: "POST" });
+      const res = await fetch(`${ROOT_PATH}/api/admin/reindex`, { method: "POST" });
       if (!res.ok) throw new Error("Re-index failed.");
       const data = await res.json();
       Swal.fire({

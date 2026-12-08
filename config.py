@@ -36,7 +36,8 @@ SERVICE_BASE_DIR = Path(__file__).resolve().parent
 # ------------------------------------------------------------------------------
 SERVICE_HOST: str = os.getenv("SERVICE_HOST", "0.0.0.0")
 SERVICE_PORT: int = int(os.getenv("SERVICE_PORT", "8001"))
-SERVICE_ROOT_PATH: str = os.getenv("SERVICE_ROOT_PATH", "").strip()
+_raw_root = os.getenv("SERVICE_ROOT_PATH", "").strip().strip("/")
+SERVICE_ROOT_PATH: str = f"/{_raw_root}" if _raw_root else ""
 
 # Base URL of the static frontend application (used for admin and status links)
 UI_BASE_URL: str = os.getenv("UI_BASE_URL", "http://127.0.0.1:8080").strip().rstrip("/")
