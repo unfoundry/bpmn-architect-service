@@ -20,6 +20,7 @@ Provides enterprise authentication handling supporting five strategies:
 """
 
 import ssl
+import sys
 import time
 import secrets
 from typing import Dict, List, Optional, Tuple
@@ -96,6 +97,74 @@ def _is_iis_admin(raw_username: str) -> bool:
     normalized = raw_username.strip().lower()
     short = normalized.split("\\")[-1] if "\\" in normalized else normalized
     return any(normalized == a or short == a for a in config.IIS_ADMIN_USERS)
+
+
+def _resolve_windows_token_handle(hex_handle: str) -> Optional[str]:
+    """
+    On Windows Server with IIS HttpPlatformHandler (`forwardWindowsAuthToken="true"`),
+    `X-IIS-WindowsAuthToken` is a hex Win32 HANDLE (e.g. '7c8'), not a username.
+    Resolves the handle to 'DOMAIN\\username' via advapi32 on Windows.
+    """
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        handle = wintypes.HANDLE(int(hex_handle.strip(), 16))
+        advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+        TokenUser = 1
+        needed = wintypes.DWORD(0)
+        advapi32.GetTokenInformation(handle, TokenUser, None, 0, ctypes.byref(needed))
+        if not needed.value:
+            return None
+
+        buf = (ctypes.c_byte * needed.value)()
+        if not advapi32.GetTokenInformation(handle, TokenUser, buf, needed, ctypes.byref(needed)):
+            return None
+
+        sid_ptr = ctypes.cast(buf, ctypes.POINTER(ctypes.c_void_p))[0]
+        name_len = wintypes.DWORD(256)
+        dom_len = wintypes.DWORD(256)
+        name_buf = ctypes.create_unicode_buffer(256)
+        dom_buf = ctypes.create_unicode_buffer(256)
+        sid_use = wintypes.DWORD(0)
+
+        ok = advapi32.LookupAccountSidW(
+            None, sid_ptr, name_buf, ctypes.byref(name_len), dom_buf, ctypes.byref(dom_len), ctypes.byref(sid_use)
+        )
+        kernel32.CloseHandle(handle)
+        if not ok:
+            return None
+        return f"{dom_buf.value}\\{name_buf.value}" if dom_buf.value else name_buf.value
+    except Exception as exc:
+        print(f"[Auth Windows Token Error] Could not resolve handle '{hex_handle}': {exc}")
+        return None
+
+
+def extract_iis_username(request: Request) -> Optional[str]:
+    """
+    Extracts the Windows username from `IIS_HEADER_NAME`, automatically resolving
+    `X-IIS-WindowsAuthToken` hex handles when running on Windows Server.
+    """
+    raw = request.headers.get(config.IIS_HEADER_NAME)
+    if not raw or not raw.strip():
+        return None
+    val = raw.strip()
+    if config.IIS_HEADER_NAME.lower() == "x-iis-windowsauthtoken":
+        resolved = _resolve_windows_token_handle(val)
+        if resolved:
+            return resolved
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=(
+                f"Header 'X-IIS-WindowsAuthToken' contains a Windows token handle ('{val}'), not a username. "
+                "Forward '{LOGON_USER}' via 'X-Forwarded-User' in IIS URL Rewrite, or run on Windows Server with HttpPlatformHandler."
+            ),
+        )
+    return val
 
 
 def _check_nested_admin_group(conn: "Connection", user_dn: str) -> bool:
@@ -335,14 +404,13 @@ async def get_current_user(
     # 3. IIS / REVERSE PROXY IDENTITY HEADER
     # --------------------------------------------------------------------------
     elif method == "iis-header":
-        user_header = request.headers.get(config.IIS_HEADER_NAME)
-        if not user_header or not user_header.strip():
+        username = extract_iis_username(request)
+        if not username:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail=f"Missing identity header '{config.IIS_HEADER_NAME}'. Ensure Windows Auth is enabled in IIS."
             )
 
-        username = user_header.strip()
         role = "admin" if _is_iis_admin(username) else "editor"
         return AuthUser(
             username=username,
@@ -355,13 +423,13 @@ async def get_current_user(
     # 4. HYBRID IIS + LDAPS GROUP RESOLUTION
     # --------------------------------------------------------------------------
     elif method == "iis-ldap":
-        user_header = request.headers.get(config.IIS_HEADER_NAME)
-        if not user_header or not user_header.strip():
+        username = extract_iis_username(request)
+        if not username:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail=f"Missing identity header '{config.IIS_HEADER_NAME}'. Ensure Windows Auth is enabled in IIS."
             )
-        return resolve_iis_ldap_user(user_header.strip())
+        return resolve_iis_ldap_user(username)
 
     # --------------------------------------------------------------------------
     # 5. LDAP / ACTIVE DIRECTORY BASIC AUTH

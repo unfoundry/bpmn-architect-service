@@ -38,7 +38,7 @@ from components.models import (
     LockActionRequest,
     LockStatusResponse,
 )
-from components.auth import get_current_user, require_admin, resolve_iis_ldap_user
+from components.auth import get_current_user, require_admin, resolve_iis_ldap_user, extract_iis_username
 from components.database import db
 from components.security import validate_bpmn_xml, validate_and_sanitize_svg
 from components.storage import storage, sanitize_diagram_id, parse_diagram_ref
@@ -303,9 +303,12 @@ async def admin_portal(request: Request):
 
     # Strategy 3: IIS Windows Auth Header (or Hybrid IIS + LDAPS)
     elif method in ("iis-header", "iis-ldap"):
-        user_header = request.headers.get(config.IIS_HEADER_NAME)
-        if user_header and user_header.strip():
-            raw_user = user_header.strip()
+        try:
+            raw_user = extract_iis_username(request)
+        except HTTPException as iis_exc:
+            raw_user = None
+            auth_err = str(iis_exc.detail)
+        if raw_user:
             if method == "iis-ldap":
                 auth_user = resolve_iis_ldap_user(raw_user)
                 if auth_user.is_admin:
@@ -321,7 +324,7 @@ async def admin_portal(request: Request):
                     current_username = raw_user
                 else:
                     auth_err = f"User '{raw_user}' is authenticated via Windows Auth but not in the admin whitelist."
-        else:
+        elif not auth_err:
             auth_err = f"Missing Windows authentication header '{config.IIS_HEADER_NAME}'."
 
     # Strategy 4: Active Directory / LDAP Basic Auth
